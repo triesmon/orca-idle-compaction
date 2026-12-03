@@ -1,0 +1,44 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "idle-compaction",
+  "name": "Idle Compaction",
+  "version": "0.2.0",
+  "description": "Sends /compact to Orca chats that sit idle with a large context, with rules per provider, a per-chat opt-out and a dry run.",
+  "author": {
+    "name": "triesmon",
+    "url": "https://github.com/triesmon"
+  },
+  "repository": "https://github.com/triesmon/orca-idle-compaction",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.281"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "idle-compaction",
+        "text": "Idle compaction on",
+        "icon": "gauge",
+        "tooltip": "Automatically compacts opted-in chats that match their idle policy"
+      }
+    ],
+    "panels": [
+      {
+        "id": "idle-compaction",
+        "title": "Idle Compaction",
+        "icon": "gauge",
+        "entry": "src/index.html",
+        "ui": "html"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

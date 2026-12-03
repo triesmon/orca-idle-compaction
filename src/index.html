@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Idle Compaction</title>
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./panel.js"></script>
+</head>
+<body>
+  <main>
+    <header class="top">
+      <div class="heading">
+        <h1>Idle Compaction</h1>
+        <p id="connection" class="connection" role="status">Connecting to Orca…</p>
+      </div>
+      <button type="button" id="refresh" class="button small">Refresh</button>
+    </header>
+
+    <section class="policy card" aria-labelledby="policy-heading">
+      <div class="section-head">
+        <h2 id="policy-heading">Idle policy</h2>
+        <button type="button" id="preview" class="button primary" disabled>Dry run</button>
+      </div>
+      <form id="policy">
+        <fieldset id="provider" aria-describedby="policy-scope" disabled>
+          <legend>Provider</legend>
+          <div id="provider-options"></div>
+        </fieldset>
+        <label>Idle for <span class="numeric"><input type="number" id="idle" min="1" max="180" step="1" inputmode="numeric" required disabled><span>min</span></span></label>
+        <label>Minimum context <span class="numeric"><input type="number" id="context" min="1" max="100" step="1" inputmode="numeric" required disabled><span>%</span></span></label>
+        <div class="form-actions">
+          <button type="submit" id="save" class="button" hidden disabled>Save policy</button>
+          <button type="button" id="reset" class="button" hidden>Use default rule</button>
+          <button type="button" id="cancel" class="button" hidden>Cancel</button>
+          <span id="policy-scope" class="hint"></span>
+        </div>
+      </form>
+      <div class="auto-controls">
+        <label class="auto-toggle">
+          <input type="checkbox" id="automatic" aria-describedby="auto-reason" disabled>
+          <span id="auto-label">Default automatic compaction</span>
+        </label>
+        <button type="button" id="auto-reset" class="button small" aria-label="Use default automatic compaction setting" hidden>Use default setting</button>
+      </div>
+      <p id="auto-reason" class="hint"></p>
+    </section>
+
+    <div class="workspace-grid">
+      <section class="inventory card" aria-labelledby="chats-heading">
+        <div class="section-head">
+          <h2 id="chats-heading">Idle chats</h2>
+          <button type="button" id="chat-view" class="button small" aria-controls="chats" disabled>Show all chats</button>
+          <p id="count"></p>
+          <label class="search" for="filter">
+            <span class="sr-only">Search chats</span>
+            <input type="search" id="filter" placeholder="Search chats">
+          </label>
+        </div>
+        <p id="feedback" class="callout" role="status" hidden></p>
+        <p id="worker-warning" class="callout" role="status" hidden></p>
+        <ul id="chats" class="chats" aria-label="Live chat status by project"></ul>
+      </section>
+
+      <section id="activity-card" class="activity card" aria-labelledby="activity-heading" hidden>
+        <h2 id="activity-heading" tabindex="-1">Activity</h2>
+        <div id="activity-content" aria-live="polite"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

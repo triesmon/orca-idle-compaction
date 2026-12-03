@@ -1,0 +1,771 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createService, InputError } from "../src/service.mjs";
+import { readRuntime } from "../src/runtime.mjs";
+import { compactionEvents, evaluate, extractContext, workerInventory, DEFAULT_SETTINGS } from "../src/policy.mjs";
+import { chatStatus, countdown } from "../src/chat-status.mjs";
+
+const id = "10000000-0000-4000-8000-000000000001";
+const now = Date.now();
+const once = { startedAt: now - 1_500_000, completedAt: now - 1_200_000, outcome: "success", state: "completed" };
+const agent = { kind: "chat", hostId: "local", orcaSessionId: id, updatedAt: once.completedAt, agent: "codex", state: "done", title: "Synthetic session", workspace: "Test" };
+const page = {
+  sessionId: id, epoch: "epoch", direction: "tail", liveCursor: { epoch: "epoch", sequence: 9 },
+  fence: 2, hostNow: now, hasNewer: false, working: false, submissions: [], items: [],
+  latestTurn: { itemId: "settled-turn", turn: once }, queuedMessages: [], actionablePromptIds: [], queuePause: null,
+  nextQueuedMessageId: null, backgroundTasks: null
+};
+const options = {
+  contextUsage: { current: { used: { kind: "report", capturedAt: once.completedAt, percentage: 72, usedTokens: 7200, windowTokens: 10000 } } },
+  conversationCommands: ["clear", "compact"], sessionNeverStarted: false
+};
+const handoff = { owner: "native", phase: "idle", direction: null, stage: null, operationId: null };
+const workers = { page: { total: 0, hasMore: false, nextCursor: null }, workers: [] };
+const liveRuntime = { runtimeId: "runtime", version: "1.4.282" };
+const emptyWorkerDock = {
+  state: "monitoring", workerDock: { revision: "run:22", open: false }, supportsTaskStop: true, children: []
+};
+
+function fixture(override = {}) {
+  let settings = override.settings ?? null;
+  let historyReads = 0;
+  const calls = [];
+  const store = {
+    get: async () => settings,
+    set: async next => { settings = next; }
+  };
+  const api = {
+    verify: override.verify ?? (async () => liveRuntime),
+    claim: override.claim,
+    compact: override.compact,
+    releaseWorker: override.releaseWorker,
+    read: async (method, params, runtimeId) => {
+      calls.push(method);
+      assert.equal(runtimeId, "runtime");
+      switch (method) {
+        case "agent.list": return { agents: override.agents ?? [override.agent ?? agent], truncated: override.truncated ?? false };
+        case "session.tabs.list":
+          assert.deepEqual(params, { worktree: "id:global-floating-terminal" });
+          return override.floatingTabs ? override.floatingTabs() : { worktree: "global-floating-terminal", tabs: [] };
+        case "agent.show": {
+          const shown = override.shown?.[params.id];
+          if (!shown) throw new Error(`No agent ${params.id}`);
+          return shown;
+        }
+        case "orchestration.workerList": return override.workers ?? workers;
+        case "agentSession.history": {
+          await override.beforeHistoryRead?.();
+          const current = { ...page, sessionId: params.sessionId, hostNow: Date.now(), ...override.page };
+          historyReads++;
+          const changes = historyReads === 3 ? override.thirdPage : historyReads % 2 === 0 ? override.secondPage : null;
+          return { ok: true, page: { ...current, ...changes } };
+        }
+        case "agentSession.handoffStatus": return override.handoff ?? handoff;
+        case "agentSession.options": return override.options ?? options;
+        default: assert.fail(`Unexpected RPC: ${method}`);
+      }
+    }
+  };
+  return { handle: createService(store, api), calls, settings: () => settings };
+}
+
+test("defaults to 4 min and 60% with all chats selected and automatic off for all providers", async () => {
+  const { handle, calls } = fixture({
+    agents: [agent, { ...agent, agent: "claude", orcaSessionId: id.replace(/1$/, "2") }],
+    claim: async () => assert.fail("Automatic compaction is off by default."),
+    compact: async () => assert.fail("Automatic compaction is off by default.")
+  });
+  const result = await handle("state");
+  assert.deepEqual(result.settings, { idleMinutes: 4, contextPercent: 60, providerPolicies: {} });
+  assert.equal(result.chats.length, 2);
+  assert.ok(result.chats.every(chat => chat.optedIn && !chat.automatic));
+  assert.equal(result.auto.enabled, false);
+  assert.equal(result.auto.active, false);
+  const reads = calls.length;
+  await handle("tick");
+  assert.equal(calls.length, reads);
+});
+
+test("reports the chat's current model and never substitutes a catalog alias", async () => {
+  const models = [{ id: "opus", label: "Opus" }, { id: "gpt-6.2-sol", label: "GPT 6.2 Sol" }];
+  for (const [id, label] of [
+    ["gpt-6.2-sol", "GPT 6.2 Sol"],
+    ["claude-opus-5-5", "Opus 5.5"],
+    ["vendor/custom-model", "vendor/custom-model"]
+  ]) {
+    const { handle } = fixture({ options: { ...options, current: { model: id }, models } });
+    assert.deepEqual((await handle("state")).chats[0].model, { id, label });
+  }
+  const { handle } = fixture({ options: { ...options, models } });
+  assert.equal((await handle("state")).chats[0].model, null);
+});
+
+test("reports each chat's Orca project, and none for a chat in a standalone folder", async () => {
+  const chatId = n => id.replace(/1$/, String(n));
+  const { handle } = fixture({ agents: [
+    { ...agent, orcaSessionId: chatId(1), repo: "sample-app", worktreeId: "repo-id::/repos/sample-app", workspace: "Feature work" },
+    { ...agent, orcaSessionId: chatId(2), worktreeId: "folder:folder-id", workspace: "Notes" },
+    { ...agent, orcaSessionId: chatId(3), repo: " ", workspace: "Scratch" }
+  ] });
+  const chats = Object.fromEntries((await handle("state")).chats.map(chat => [chat.id, chat]));
+  assert.deepEqual([chats[chatId(1)].project, chats[chatId(1)].workspace], ["sample-app", "Feature work"]);
+  assert.deepEqual([chats[chatId(2)].project, chats[chatId(2)].workspace], [null, "Notes"]);
+  assert.equal(chats[chatId(3)].project, null);
+});
+
+const floatingId = id.replace(/1$/, "7");
+const floatingPlace = {
+  ...agent, orcaSessionId: floatingId, agent: "claude", title: "Floating chat",
+  worktreeId: "global-floating-terminal", workspace: "global-floating-terminal"
+};
+const floatingTabs = () => ({ worktree: "global-floating-terminal", tabs: [
+  { type: "terminal", id: "terminal-tab" },
+  { type: "agent-session", id: `agent-session:${floatingId}`, sessionId: floatingId, agent: "claude" },
+  { type: "agent-session", id: "agent-session:unknown", sessionId: id.replace(/1$/, "8"), agent: "claude" },
+  { type: "agent-session", id: "agent-session:bad", sessionId: "not-a-session" }
+] });
+
+test("lists Floating Workspace chats, which Orca's chat inventory leaves out", async () => {
+  const { handle, calls } = fixture({
+    floatingTabs,
+    shown: { [floatingId]: { orcaSessionId: floatingId, kind: "chat", places: [
+      floatingPlace, { ...floatingPlace, worktreeId: "repo-id::/repos/elsewhere", workspace: "Elsewhere" }
+    ] } }
+  });
+  const chats = (await handle("state")).chats;
+  assert.deepEqual(chats.map(chat => [chat.title, chat.workspace, chat.project]), [
+    ["Synthetic session", "Test", null], ["Floating chat", "Floating Workspace", null]
+  ]);
+  // One check per chat tab with a session ID. A chat Orca can't show is left out.
+  assert.equal(calls.filter(method => method === "agent.show").length, 2);
+});
+
+test("a floating chat is compacted like any other, and listed once if Orca's inventory has it too", async () => {
+  const commands = [];
+  const { handle } = fixture({
+    settings: { ...DEFAULT_SETTINGS, automatic: true },
+    agents: [floatingPlace],
+    floatingTabs,
+    shown: { [floatingId]: { orcaSessionId: floatingId, kind: "chat", places: [floatingPlace] } },
+    claim: async () => async () => {},
+    compact: async (_, envelope) => commands.push(envelope.sessionId)
+  });
+  assert.deepEqual((await handle("state")).chats.map(chat => chat.id), [floatingId]);
+  await handle("tick");
+  assert.deepEqual(commands, [floatingId]);
+});
+
+test("every other chat still shows when Orca can't list the Floating Workspace", async () => {
+  const { handle } = fixture({ floatingTabs: () => { throw new Error("Orca refused the request."); } });
+  const result = await handle("state");
+  assert.equal(result.runtime.error, null);
+  assert.deepEqual(result.chats.map(chat => chat.id), [id]);
+});
+
+test("reads Orca's tab list only for the Floating Workspace", async () => {
+  for (const params of [{ worktree: "id:repo-id::/repos/sample-app" }, {}, null,
+    { worktree: "id:global-floating-terminal", extra: true }]) {
+    await assert.rejects(readRuntime("session.tabs.list", params), /Unsupported Orca read/);
+  }
+  await assert.rejects(readRuntime("session.tabs.listAll", null), /Unsupported Orca read/);
+});
+
+test("persists deselection, selects new chats, and rejects invalid or unlisted changes", async () => {
+  const agents = [agent];
+  const { handle, settings } = fixture({ agents });
+  await handle("state");
+  let result = await handle("settings", { action: "opt-in", id, value: false });
+  assert.equal(result.chats[0].optedIn, false);
+  assert.equal(result.chats[0].evaluation.label, "Excluded");
+  await handle("settings", { action: "policy", idleMinutes: 35, contextPercent: 80 });
+  assert.deepEqual(settings(), {
+    idleMinutes: 35, contextPercent: 80, automatic: false, optedOut: [id], providerPolicies: {}, providerAutomatic: {},
+    managedWorkers: {}
+  });
+  const newId = id.replace(/1$/, "2");
+  await assert.rejects(handle("settings", { action: "opt-in", id: newId, value: true }), InputError);
+  await assert.rejects(handle("settings", { action: "policy", idleMinutes: 0, contextPercent: 101 }), InputError);
+  await assert.rejects(handle("settings", { action: "enable-auto" }), InputError);
+  agents.push({ ...agent, orcaSessionId: newId });
+  result = await handle("dry-run");
+  assert.deepEqual(result.dryRun.entries.map(entry => entry.id), [newId]);
+  result = await handle("settings", { action: "opt-in", id, value: true });
+  assert.equal(result.chats[0].evaluation.label, "Waiting for idle time");
+  assert.deepEqual(settings().optedOut, []);
+});
+
+test("older saved selections keep their exact scope after an update", async () => {
+  const otherId = id.replace(/1$/, "2");
+  const commands = [];
+  const { handle } = fixture({
+    settings: { idleMinutes: 4, contextPercent: 60, automatic: true, optedIn: [id] },
+    agents: [agent, { ...agent, orcaSessionId: otherId }],
+    claim: async () => async () => {},
+    compact: async (_, envelope) => commands.push(envelope.sessionId)
+  });
+  const result = await handle("state");
+  assert.deepEqual(result.chats.map(chat => chat.optedIn), [true, false]);
+  await handle("tick");
+  assert.deepEqual(commands, [id]);
+  await handle("settings", { action: "automatic", value: false });
+  await handle("settings", { action: "opt-in", id, value: false });
+  assert.ok((await handle("state")).chats.every(chat => !chat.optedIn));
+});
+
+test("an older empty selection adopts the new default and clears enabled switches", async () => {
+  const { handle, calls } = fixture({
+    settings: { idleMinutes: 8, contextPercent: 70, automatic: true, optedIn: [],
+      providerAutomatic: { codex: true, claude: false } },
+    claim: async () => assert.fail("The migrated empty policy must stay inactive."),
+    compact: async () => assert.fail("The migrated empty policy must stay inactive.")
+  });
+  const view = await handle("state");
+  assert.equal(view.chats[0].optedIn, true);
+  assert.equal(view.chats[0].automatic, false);
+  assert.equal(view.auto.active, false);
+  assert.equal(view.auto.enabled, false);
+  assert.deepEqual(view.auto.overrides, { claude: false });
+  assert.equal(view.settings.idleMinutes, 8);
+  assert.equal(view.settings.contextPercent, 70);
+  const reads = calls.length;
+  await handle("tick");
+  assert.equal(calls.length, reads);
+});
+
+test("provider policies override legacy defaults only for matching chats and can be reset", async () => {
+  const claudeId = id.replace(/1$/, "2");
+  const openCodeId = id.replace(/1$/, "3");
+  const optedIn = [id, claudeId, openCodeId];
+  const { handle, settings } = fixture({
+    settings: { idleMinutes: 10, contextPercent: 60, optedIn },
+    agents: [agent, { ...agent, agent: "claude", orcaSessionId: claudeId },
+      { ...agent, agent: "opencode2", orcaSessionId: openCodeId }]
+  });
+  let result = await handle("state");
+  const labels = () => Object.fromEntries(result.chats.map(row => [row.provider, row.evaluation.label]));
+  assert.deepEqual(labels(), { codex: "Matches policy", claude: "Matches policy", opencode2: "Matches policy" });
+
+  const override = (provider, rule) => handle("settings", { action: "provider-policy", provider, rule });
+  const claudeRule = { idleMinutes: 54, contextPercent: 65 };
+  const openCodeRule = { idleMinutes: 12, contextPercent: 80 };
+  await override("claude", claudeRule);
+  await override("opencode2", openCodeRule);
+  result = await handle("dry-run");
+  assert.deepEqual(labels(), { codex: "Matches policy", claude: "Waiting for idle time", opencode2: "Below threshold" });
+  assert.deepEqual(result.dryRun.entries.map(entry => entry.matchesPolicy), [true, false, false]);
+  result = await handle("dry-run", { provider: "claude" });
+  assert.equal(result.dryRun.provider, "claude");
+  assert.deepEqual(result.dryRun.entries.map(entry => entry.id), [claudeId]);
+  await assert.rejects(handle("dry-run", { provider: "__proto__" }), InputError);
+  assert.deepEqual(settings(), { idleMinutes: 10, contextPercent: 60, automatic: false, selectedOnly: optedIn,
+    providerPolicies: { claude: claudeRule, opencode2: openCodeRule }, providerAutomatic: {}, managedWorkers: {} });
+
+  result = await handle("settings", { action: "policy", idleMinutes: 10, contextPercent: 75 });
+  assert.deepEqual(labels(), { codex: "Below threshold", claude: "Waiting for idle time", opencode2: "Below threshold" });
+  result = await override("claude", null);
+  assert.deepEqual(labels(), { codex: "Below threshold", claude: "Below threshold", opencode2: "Below threshold" });
+  assert.equal(result.chats.find(row => row.provider === "claude").policyOverride, null);
+  assert.deepEqual(settings().providerPolicies, { opencode2: openCodeRule });
+  await assert.rejects(override("opencode2", { ...openCodeRule, idleMinutes: 0 }), InputError);
+  await assert.rejects(override("__proto__", claudeRule), InputError);
+  await assert.rejects(override("unlisted", claudeRule), InputError);
+});
+
+test("dry run shows policy matches as skipped and performs read RPCs only", async () => {
+  const { handle, calls } = fixture();
+  const result = await handle("dry-run");
+  assert.equal(result.chats[0].evaluation.label, "Matches policy");
+  assert.equal(result.dryRun.entries[0].matchesPolicy, true);
+  assert.equal(result.dryRun.entries[0].kind, "skipped");
+  assert.equal(result.auto.available, false);
+  assert.equal(calls.some(call => call.endsWith("conversationCommand")), false);
+});
+
+test("the scheduler sends only when enabled and never retries an unconfirmed attempt for the same turn", async () => {
+  const attempts = new Set();
+  const commands = [];
+  const { handle } = fixture({
+    claim: async (chatId, turnId) => {
+      const key = `${chatId}/${turnId}`;
+      if (attempts.has(key)) return null;
+      attempts.add(key);
+      return async () => attempts.delete(key);
+    },
+    compact: async (runtimeId, envelope) => {
+      commands.push(envelope);
+      assert.equal(runtimeId, "runtime");
+      throw new Error("Transport outcome unknown.");
+    }
+  });
+
+  assert.equal((await handle("state")).auto.enabled, false);
+  await handle("tick");
+  assert.equal(commands.length, 0);
+  assert.equal((await handle("settings", { action: "automatic", value: true })).auto.enabled, true);
+  await handle("settings", { action: "opt-in", id, value: false });
+  await handle("tick");
+  assert.equal(commands.length, 0);
+  await handle("settings", { action: "opt-in", id, value: true });
+  await handle("dry-run", { provider: "codex" });
+  assert.equal(commands.length, 0);
+  await handle("tick");
+  await handle("tick");
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].sessionId, id);
+  assert.equal(commands[0].expectedRuntimeFence, page.fence);
+  assert.match(commands[0].payloadFingerprint, /^[0-9a-f]{64}$/);
+  assert.equal((await handle("state")).activity[0].kind, "unconfirmed");
+  await handle("settings", { action: "automatic", value: false });
+  await handle("tick");
+  assert.equal(commands.length, 1);
+});
+
+test("a journal change in the last read releases the claim without submitting", async () => {
+  let releases = 0;
+  const { handle } = fixture({
+    settings: { ...DEFAULT_SETTINGS, automatic: true },
+    thirdPage: { working: true },
+    claim: async () => async () => { releases++; },
+    compact: async () => assert.fail("A new turn started before submission.")
+  });
+  await handle("tick");
+  assert.equal(releases, 1);
+});
+
+test("a dock-only chat can compact unless the final journal read reports background work", async () => {
+  for (const [backgroundTasks, expectedCommands] of [
+    [emptyWorkerDock, 1],
+    [{ ...emptyWorkerDock, children: [{}] }, 0],
+    [{ ...emptyWorkerDock, tasks: [{}] }, 0],
+    [{ ...emptyWorkerDock, incomplete: true }, 0]
+  ]) {
+    let commands = 0;
+    let releasedClaims = 0;
+    const { handle } = fixture({
+      settings: { ...DEFAULT_SETTINGS, automatic: true },
+      page: { backgroundTasks: emptyWorkerDock },
+      thirdPage: { backgroundTasks },
+      claim: async () => async () => { releasedClaims++; },
+      compact: async () => {
+        commands++;
+        return { ok: true, value: { state: "completed" } };
+      }
+    });
+    await handle("tick");
+    assert.equal(commands, expectedCommands);
+    assert.equal(releasedClaims, 1 - expectedCommands);
+  }
+});
+
+test("a stopped or failed last turn can compact, but a turn with no recorded ending can't", async () => {
+  for (const [ending, settled] of [
+    [{ state: "completed", outcome: "success" }, true],
+    [{ state: "interrupted", outcome: "cancellation" }, true],
+    [{ state: "completed", outcome: "failure" }, true],
+    [{ state: "interrupted" }, false],
+    [{ state: "completed" }, false],
+    [{ state: "running" }, false]
+  ]) {
+    let commands = 0;
+    const { handle } = fixture({
+      settings: { ...DEFAULT_SETTINGS, automatic: true },
+      page: { latestTurn: { itemId: "settled-turn", turn: { ...once, outcome: undefined, ...ending } } },
+      claim: async () => async () => {},
+      compact: async () => {
+        commands++;
+        return { ok: true, value: { state: "completed" } };
+      }
+    });
+    const [chat] = (await handle("state")).chats;
+    const label = JSON.stringify(ending);
+    assert.equal(chat.idle, settled, label);
+    assert.equal(chat.evaluation.match, settled, label);
+    if (!settled) assert.equal(chat.status.label, "Idle status unknown", label);
+    await handle("tick");
+    assert.equal(commands, settled ? 1 : 0, label);
+  }
+});
+
+test("provider switches override either default and control actual command submission", async () => {
+  const claudeId = id.replace(/1$/, "2");
+  const commands = [];
+  const { handle, settings } = fixture({
+    settings: { idleMinutes: 10, contextPercent: 60, automatic: true, optedIn: [id, claudeId] },
+    agents: [agent, { ...agent, agent: "claude", orcaSessionId: claudeId }],
+    claim: async () => async () => {},
+    compact: async (_, envelope) => {
+      commands.push(envelope.sessionId);
+      return { ok: true, value: { state: "completed" } };
+    }
+  });
+  const chatSettings = result => Object.fromEntries(result.chats.map(chat => [chat.provider, chat.automatic]));
+  const setClaude = value => handle("settings", { action: "provider-automatic", provider: "claude", value });
+
+  assert.deepEqual(chatSettings(await handle("state")), { codex: true, claude: true });
+  const disabledClaude = await setClaude(false);
+  assert.deepEqual(disabledClaude.auto.overrides, { claude: false });
+  assert.deepEqual(chatSettings(disabledClaude), { codex: true, claude: false });
+  await handle("tick");
+  assert.deepEqual(commands, [id]);
+
+  await handle("settings", { action: "automatic", value: false });
+  const enabledClaude = await setClaude(true);
+  assert.equal(enabledClaude.auto.enabled, false);
+  assert.equal(enabledClaude.auto.active, true);
+  assert.deepEqual(chatSettings(enabledClaude), { codex: false, claude: true });
+  await handle("tick");
+  assert.deepEqual(commands, [id, claudeId]);
+  await handle("settings", { action: "provider-policy", provider: "claude", rule: null });
+  assert.deepEqual(settings().providerAutomatic, { claude: true });
+
+  const inherited = await setClaude(null);
+  assert.equal(inherited.auto.active, false);
+  assert.deepEqual(chatSettings(inherited), { codex: false, claude: false });
+  await handle("tick");
+  assert.deepEqual(commands, [id, claudeId]);
+});
+
+test("active, approving, pending, background, and dispatched sessions are skipped", async () => {
+  const activeWorker = { resource: { endpointIncarnation: `structured:${id}` }, terminalState: "active", dispatchStatus: "dispatched" };
+  const inventory = { page: { total: 1, hasMore: false, nextCursor: null }, workers: [activeWorker] };
+  for (const [override, label, idle] of [
+    [{ page: { working: true } }, "Working", false],
+    [{ page: { actionablePromptIds: ["prompt"] } }, "Needs input", false],
+    [{ page: { queuedMessages: [{}] } }, "Pending work", false],
+    [{ page: { submissions: [{ dispatchState: "unknown" }] } }, "Pending work", false],
+    [{ page: { backgroundTasks: {} } }, "Background work", false],
+    [{ page: { backgroundTasks: { ...emptyWorkerDock, children: [{}] } } }, "Background work", false],
+    [{ page: { backgroundTasks: { ...emptyWorkerDock, tasks: [{}] } } }, "Background work", false],
+    [{ page: { backgroundTasks: { ...emptyWorkerDock, incomplete: true } } }, "Background work", false],
+    [{ workers: inventory }, "Open dispatch", false],
+    [{ truncated: true }, "Dispatch status unknown", true],
+    [{ handoff: { owner: "unknown" } }, "Handoff status unknown", true],
+    [{ options: { ...options, conversationCommands: [] } }, "Unsupported", true],
+    [{ options: { ...options, contextUsage: null } }, "Context unknown", true]
+  ]) {
+    const { handle } = fixture(override);
+    const result = await handle("dry-run");
+    assert.equal(result.chats[0].evaluation.label, label);
+    assert.equal(result.chats[0].idle, idle, label);
+    assert.equal(result.dryRun.entries[0].matchesPolicy, false);
+  }
+});
+
+test("the panel reports idle before the policy timer and independently of context or selection", async () => {
+  const recent = { ...page.latestTurn, turn: { ...once, completedAt: Date.now() - 1_000 } };
+  for (const [override, label] of [
+    [{ page: { latestTurn: recent, backgroundTasks: emptyWorkerDock } }, "Waiting for idle time"],
+    [{ settings: { ...DEFAULT_SETTINGS, contextPercent: 100 } }, "Below threshold"],
+    [{ settings: { ...DEFAULT_SETTINGS, optedOut: [id] } }, "Excluded"]
+  ]) {
+    const result = await fixture(override).handle("state");
+    assert.equal(result.chats[0].idle, true, label);
+    assert.equal(result.chats[0].evaluation.label, label);
+  }
+});
+
+test("chat and dry-run messages name the effective limit and count down only to a compaction", async () => {
+  const settings = { ...DEFAULT_SETTINGS, providerPolicies: { codex: { idleMinutes: 4, contextPercent: 80 } } };
+  // Automatic compaction needs /compact available. A dry run never sends it.
+  const automatic = { settings: { ...DEFAULT_SETTINGS, automatic: true }, claim: assert.fail, compact: assert.fail };
+  const recent = { ...page.latestTurn, turn: { ...once, completedAt: now - 90_000 } };
+  // The panel counts down to the time the 4 min idle rule is met.
+  const until = recent.turn.completedAt + 4 * 60_000;
+  for (const [overrides, label, wait] of [
+    [{ settings }, "Needs 80% context", undefined],
+    [{ ...automatic, page: { latestTurn: recent } }, /^Compacting in 2m \d+s$/, { until, then: "Compacting soon" }],
+    [{ page: { latestTurn: recent } }, "Automatic compaction off", undefined],
+    [{ settings, page: { latestTurn: recent } }, "Needs 80% context", undefined],
+    [automatic, "Compacting soon", undefined],
+    [{}, "Automatic compaction off", undefined]
+  ]) {
+    const result = await fixture(overrides).handle("dry-run");
+    const { status } = result.chats[0];
+    if (label instanceof RegExp) assert.match(status.label, label);
+    else assert.equal(status.label, label);
+    assert.deepEqual(status.wait, wait);
+    assert.ok(result.dryRun.entries[0].detail.includes(status.label));
+  }
+});
+
+test("every status has a tone, so the panel can color what will happen", () => {
+  const rule = { idleMinutes: 4, contextPercent: 30 };
+  const waiting = { label: "Waiting for idle time", match: false };
+  const base = { optedIn: true, automatic: true, percentage: 50, sampledAt: now, idleMs: 60_000, evaluation: waiting };
+  const blocked = label => ({ ...base, evaluation: { label, match: false } });
+  for (const [chat, label, tone] of [
+    [base, "Compacting in 3m", "scheduled"],
+    [{ ...base, evaluation: { label: "Matches policy", match: true } }, "Compacting soon", "scheduled"],
+    [{ ...base, lastCompact: "success", evaluation: { label: "Already compacted", match: false } }, "Compacted", "done"],
+    [{ ...base, lastCompact: "unconfirmed", evaluation: { label: "Already compacted", match: false } }, "Compaction unconfirmed", "attention"],
+    [blocked("Needs input"), "Needs input", "attention"],
+    [{ ...base, percentage: 20 }, "Needs 30% context", "below"],
+    [blocked("Working"), "Working", "busy"],
+    [{ ...base, automatic: false }, "Automatic compaction off", "off"],
+    [{ ...base, optedIn: false }, "Excluded", "off"],
+    [blocked("Unsupported"), "/compact unavailable", "off"],
+    [blocked("Idle state unconfirmed"), "Idle status unknown", "unknown"],
+    [blocked("A reason added later"), "A reason added later", "unknown"]
+  ]) {
+    const status = chatStatus(chat, rule);
+    assert.deepEqual([status.label, status.tone], [label, tone]);
+  }
+});
+
+test("a wait counts down in seconds under a minute, then minutes and seconds, then hours and minutes", () => {
+  for (const [ms, text] of [
+    [0, "0s"], [-5_000, "0s"], [400, "1s"], [45_000, "45s"], [59_001, "1m"], [61_000, "1m 1s"],
+    [150_000, "2m 30s"], [3_599_001, "1h"], [3_660_000, "1h 1m"]
+  ]) assert.equal(countdown(ms), text, String(ms));
+});
+
+test("only a known enrolled worker gets an expired-window message", async () => {
+  const dispatchId = "ctx_bbbbbbbbbbbb";
+  const job = { sessionId: id, resourceId: "wtr_finished" };
+  const finished = { dispatchId, dispatchStatus: "completed", workerState: "succeeded",
+    terminalState: "retained", resource: { id: job.resourceId, endpointIncarnation: `structured:${id}`,
+      ownerDispatchId: dispatchId }, projection: { liveness: { verdict: "exited" } } };
+  const settings = { ...DEFAULT_SETTINGS, providerAutomatic: { claude: true }, managedWorkers: { [dispatchId]: job } };
+  const base = { agent: { ...agent, agent: "claude", updatedAt: now }, settings,
+    workers: { workers: [finished], page: { ...workers.page, total: 1 } } };
+  const result = await fixture(base).handle("dry-run");
+  const chat = result.chats[0];
+  assert.equal(chat.status.label, "Idle too long");
+  assert.match(chat.status.hint, /5 min.*\/compact/);
+  assert.equal(chat.worker, null);
+  assert.equal(result.dryRun.entries[0].matchesPolicy, false);
+  assert.ok(result.dryRun.entries[0].detail.includes(chat.status.hint));
+  for (const [override, expected] of [
+    [{ settings: { ...settings, managedWorkers: {} } }, "Worker exited"],
+    [{ settings: { ...settings, managedWorkers: { [dispatchId]: { ...job, resourceId: "other" } } } }, "Worker exited"],
+    [{ workers: { workers: [finished, { ...finished, dispatchStatus: "dispatched" }],
+      page: { ...workers.page, total: 2 } } }, "Waiting for worker"],
+    [{ workers }, "Automatic compaction off"],
+    // With /compact available, the same chat counts down to its compaction.
+    [{ workers, claim: assert.fail, compact: assert.fail }, /^Compacting in (4m|3m \d+s)$/]
+  ]) {
+    const { label } = (await fixture({ ...base, ...override }).handle("state")).chats[0].status;
+    if (expected instanceof RegExp) assert.match(label, expected);
+    else assert.equal(label, expected);
+  }
+  const unsupported = await fixture({ ...base, options: { ...options, conversationCommands: [] } }).handle("state");
+  assert.doesNotMatch(unsupported.chats[0].status.hint, /\/compact/);
+
+  const live = { ...finished, resource: { ...finished.resource, ownershipState: "owned", releaseState: "retained",
+    retainedReason: "user_requested", originDispatchId: dispatchId, priorOwnerDispatchIds: [] },
+    projection: { liveness: { verdict: "live" }, host: { kind: "local", id: "local" },
+      provider: { id: "claude" }, stage: { activity: "done" } } };
+  const enrolled = { ...base, workers: { ...base.workers, workers: [live] },
+    compact: assert.fail, claim: assert.fail, releaseWorker: assert.fail };
+  assert.equal((await fixture(enrolled).handle("state")).chats[0].status.label, "Idle too long");
+  const withinWindow = { latestTurn: { ...page.latestTurn, turn: { ...once, completedAt: now - 90_000 } } };
+  assert.equal((await fixture({ ...enrolled, page: withinWindow }).handle("state")).chats[0].status.label, "Worker check in 2 min");
+});
+
+test("an exited worker reports its exit and suggests /compact only at its threshold", async () => {
+  const dispatchId = "ctx_bbbbbbbbbbbb";
+  const job = { sessionId: id, resourceId: "wtr_finished" };
+  const finished = { dispatchId, dispatchStatus: "completed", workerState: "succeeded",
+    terminalState: "retained", resource: { id: job.resourceId, endpointIncarnation: `structured:${id}`,
+      ownerDispatchId: dispatchId }, projection: { liveness: { verdict: "exited" } } };
+  // The chat took more turns after this attempt, then the worker exited.
+  const attempt = { deadline: once.completedAt - 600_000, epoch: "epoch", sequence: 3, operation: "earlier-attempt" };
+  const settings = { ...DEFAULT_SETTINGS, providerAutomatic: { claude: true },
+    managedWorkers: { [dispatchId]: { ...job, attempt } } };
+  const base = { agent: { ...agent, agent: "claude", updatedAt: now }, settings,
+    workers: { workers: [finished], page: { ...workers.page, total: 1 } } };
+  const status = async override => (await fixture({ ...base, ...override }).handle("state")).chats[0].status;
+  assert.deepEqual(await status({}), { label: "Worker exited", hint: "Run /compact in this chat.", tone: "attention" });
+
+  const low = { ...options, contextUsage: { current: { used: { ...options.contextUsage.current.used, percentage: 20 } } } };
+  for (const [override, label] of [
+    [{ options: low }, "Worker exited"],
+    [{ options: low, settings: { ...settings, managedWorkers: {} } }, "Worker exited"],
+    [{ options: low, settings: { ...settings, managedWorkers: { [dispatchId]: job } } }, "Idle too long"]
+  ]) {
+    const result = await status(override);
+    assert.equal(result.label, label);
+    assert.doesNotMatch(result.hint ?? "", /\/compact/);
+  }
+
+  // A live worker still waits on its attempt.
+  const live = { ...finished, resource: { ...finished.resource, ownershipState: "owned", releaseState: "retained",
+    retainedReason: "user_requested", originDispatchId: dispatchId, priorOwnerDispatchIds: [] },
+    projection: { liveness: { verdict: "live" }, host: { kind: "local", id: "local" },
+      provider: { id: "claude" }, stage: { activity: "done" } } };
+  const enrolled = { workers: { ...base.workers, workers: [live] },
+    compact: assert.fail, claim: assert.fail, releaseWorker: assert.fail };
+  assert.equal((await status(enrolled)).label, "Compaction unconfirmed");
+});
+
+test("journal movement or stale host state never produces a policy match", async () => {
+  for (const [override, label] of [
+    [{ secondPage: { liveCursor: { epoch: "epoch", sequence: 10 } } }, "State changed"],
+    [{ secondPage: { fence: 3 } }, "State changed"],
+    [{ secondPage: { working: true } }, "Working"],
+    [{ page: { hostNow: now - 120_000 } }, "Unknown"]
+  ]) {
+    const result = await fixture(override).handle("dry-run");
+    assert.equal(result.chats[0].evaluation.label, label);
+    assert.equal(result.chats[0].idle, false, label);
+  }
+  assert.equal(evaluate({ sampledAt: now - 50_000 }, DEFAULT_SETTINGS, now).match, false);
+});
+
+test("reports the live desktop version and discards rows after Orca restarts", async () => {
+  let verifies = 0;
+  const { handle } = fixture({ verify: async () => ++verifies < 3 ? liveRuntime : { ...liveRuntime, runtimeId: "restarted" } });
+  const first = await handle("state");
+  assert.equal(first.chats.length, 1);
+  assert.equal(first.runtime.version, liveRuntime.version);
+  const result = await handle("dry-run");
+  assert.equal(result.chats.length, 0);
+  assert.equal(result.runtime.scannedAt, null);
+  assert.match(result.dryRun.error, /Could not verify live state/);
+});
+
+test("matches structured workers by endpoint incarnation and fails closed for an unmappable live worker", () => {
+  const row = { resource: { endpointIncarnation: `structured:${id}` }, dispatchStatus: "dispatched" };
+  const result = workerInventory({ page: { total: 2, hasMore: false, nextCursor: null },
+    workers: [row, { resource: { endpointIncarnation: "terminal:unknown" }, dispatchStatus: "dispatched" }] });
+  assert.equal(result.workers.get(id), true);
+  assert.equal(result.complete, false);
+});
+
+test("finished launch failures with no chat leave a complete worker roster usable", async () => {
+  const failed = {
+    dispatchStatus: "failed", workerState: "failed", resource: null, terminalState: null, agentTerminalHandle: null
+  };
+  const beforeLaunch = { ...failed, projection: {
+    outcome: "failed", stage: { detail: "worktree_create" },
+    liveness: { verdict: "unverifiable", reason: "missing_status" },
+    resource: { state: "absent", reason: "not_materialized" }
+  } };
+  const afterExit = { ...failed, projection: { liveness: { verdict: "exited" } } };
+  const inventory = { page: { total: 2, hasMore: false, nextCursor: null }, workers: [beforeLaunch, afterExit] };
+  const { handle } = fixture({ workers: inventory });
+  const result = await handle("dry-run");
+  assert.equal(result.runtime.incomplete, false);
+  assert.equal(result.chats[0].evaluation.label, "Matches policy");
+
+  const failedAfterStarting = { ...beforeLaunch, projection: {
+    ...beforeLaunch.projection, stage: { detail: "dispatch_input" }
+  } };
+  const reportsLiveWorker = { ...beforeLaunch, projection: {
+    ...beforeLaunch.projection, liveness: { verdict: "live" }
+  } };
+  for (const row of [failedAfterStarting, reportsLiveWorker, { ...beforeLaunch, agentTerminalHandle: "known-handle" }]) {
+    assert.equal(workerInventory({ ...inventory, workers: [row, afterExit] }).complete, false);
+  }
+  assert.equal(workerInventory({ ...inventory, page: { ...inventory.page, hasMore: true } }).complete, false);
+});
+
+test("context is bound to its latest turn and estimates use both cache counters", () => {
+  const stale = { ...options, contextUsage: { current: { used: { ...options.contextUsage.current.used, capturedAt: once.startedAt - 10_000 } } } };
+  assert.equal(extractContext(stale, once, now).fresh, false);
+  const estimate = { contextUsage: { current: {
+    used: { kind: "estimate", capturedAt: once.completedAt,
+      usage: { inputTokens: 100, cacheCreationInputTokens: 20, cacheReadInputTokens: 30 } },
+    window: { tokens: 200, capturedAt: once.startedAt }
+  } } };
+  assert.deepEqual(extractContext(estimate, once, now), { percentage: 75, estimated: true, fresh: true });
+});
+
+test("a success-shaped command turn needs a provider marker in its own turn scope", () => {
+  const command = { itemId: "command", body: { kind: "message", command: { name: "compact" } } };
+  const turn = { itemId: "turn", body: { ...once, kind: "turn", userItemId: "command" } };
+  const marker = { itemId: "marker", body: { kind: "status", presentation: "compaction" }, turnScope: { kind: "turn", turnItemId: "turn" } };
+  assert.equal(compactionEvents({ items: [command, turn] })[0].kind, "unconfirmed");
+  assert.equal(compactionEvents({ items: [command, turn, { ...marker, turnScope: { turnItemId: "other" } }] })[0].kind, "unconfirmed");
+  assert.equal(compactionEvents({ items: [command, turn, marker] })[0].kind, "success");
+});
+
+test("only an opted-in worker with the matching compact turn can be released", async () => {
+  const dispatchId = "ctx_bbbbbbbbbbbb";
+  const resource = {
+    id: "wtr_test", ownershipState: "owned", releaseState: "retained", retainedReason: "user_requested",
+    originDispatchId: dispatchId, ownerDispatchId: dispatchId, priorOwnerDispatchIds: [],
+    endpointIncarnation: `structured:${id}`
+  };
+  const completedAt = Date.now() - 70_000;
+  const journal = {
+    ...page, backgroundTasks: emptyWorkerDock,
+    latestTurn: { itemId: "original", turn: { ...once, completedAt } }
+  };
+  let failFinalRead = true;
+  let releasedClaims = 0;
+  const commands = [];
+  const releases = [];
+  const ownership = { ...handoff };
+  const { handle, settings } = fixture({
+    agent: { ...agent, agent: "claude", updatedAt: completedAt },
+    settings: { ...DEFAULT_SETTINGS, automatic: true, idleMinutes: 1 },
+    page: journal,
+    handoff: ownership,
+    beforeHistoryRead: () => {
+      if (failFinalRead && settings().managedWorkers[dispatchId]?.attempt) {
+        failFinalRead = false;
+        throw new Error("The final journal read timed out.");
+      }
+    },
+    workers: { ...workers, page: { ...workers.page, total: 1 }, workers: [{
+      dispatchId, dispatchStatus: "completed", terminalState: "retained", workerState: "succeeded",
+      resource, projection: {
+        provider: { id: "claude" }, host: { kind: "local", id: "local" },
+        liveness: { verdict: "live" }, stage: { activity: "done" }
+      }
+    }] },
+    compact: async (_runtime, envelope) => {
+      commands.push(envelope.clientOperationId);
+      throw new Error("The compact receipt timed out.");
+    },
+    claim: async () => async () => { releasedClaims++; },
+    releaseWorker: async (_runtime, dispatch) => {
+      releases.push(dispatch);
+      return { state: "released" };
+    }
+  });
+  await handle("tick");
+  assert.deepEqual(commands, []);
+  await handle("settings", { action: "manage-worker", dispatchId, value: true });
+  await assert.rejects(handle("tick"), /The final journal read timed out/);
+  assert.deepEqual(commands, []);
+  assert.equal(releasedClaims, 1);
+  assert.equal(settings().managedWorkers[dispatchId].attempt, undefined);
+  await handle("tick");
+  assert.equal(commands.length, 1);
+  const [operation] = commands;
+  assert.equal(settings().managedWorkers[dispatchId].attempt.operation, operation);
+  await handle("tick");
+  assert.deepEqual(releases, []);
+  const correct = `orca:${operation}`;
+  journal.latestTurn = { itemId: "compact-turn", turn: {
+    ...once, completedAt: Date.now(), userItemId: "unrelated"
+  } };
+  journal.liveCursor = { epoch: journal.epoch, sequence: 15 };
+  journal.submissions = [{ clientMessageId: operation, dispatchState: "accepted" }];
+  journal.items = [
+    { itemId: "unrelated", sequence: 10, body: { command: { name: "compact" } } },
+    { itemId: correct, sequence: 11, body: { command: { name: "compact" } } },
+    { sequence: 14, body: { presentation: "compaction" }, turnScope: { turnItemId: "compact-turn" } }
+  ];
+  await handle("tick");
+  assert.deepEqual(releases, []);
+  journal.latestTurn.turn.userItemId = correct;
+  resource.ownerDispatchId = "ctx_cccccccccccc";
+  await handle("tick");
+  assert.deepEqual(releases, []);
+  resource.ownerDispatchId = dispatchId;
+  journal.backgroundTasks = { ...emptyWorkerDock, incomplete: true };
+  await handle("tick");
+  assert.deepEqual(releases, []);
+  journal.backgroundTasks = emptyWorkerDock;
+  ownership.owner = "unknown";
+  await handle("tick");
+  assert.deepEqual(releases, []);
+  ownership.owner = "native";
+  await handle("tick");
+  assert.deepEqual(releases, [dispatchId]);
+  assert.deepEqual(commands, [operation]);
+  assert.equal(settings().managedWorkers[dispatchId], undefined);
+});
