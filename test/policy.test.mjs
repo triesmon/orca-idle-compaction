@@ -335,6 +335,104 @@ test("the scheduler sends only when enabled and never retries an unconfirmed att
   assert.equal(commands.length, 1);
 });
 
+test("the status bar summary follows the scheduler's passes and reads nothing itself", async () => {
+  const attempts = new Set();
+  const key = (chatId, turnId) => `${chatId}/${turnId}`;
+  let answer = { ok: true, value: { state: "completed" } };
+  const input = {
+    settings: { ...DEFAULT_SETTINGS, automatic: true },
+    claim: async (chatId, turnId) => {
+      if (attempts.has(key(chatId, turnId))) return null;
+      attempts.add(key(chatId, turnId));
+      return async () => attempts.delete(key(chatId, turnId));
+    },
+    claimed: async (chatId, turnId) => attempts.has(key(chatId, turnId)),
+    compact: async () => answer
+  };
+  const { handle, calls } = fixture(input);
+  const counts = summary => [summary.compacting, summary.soon.map(entry => entry.title), summary.failed, summary.watched];
+
+  // Before any pass it has the rule and nothing to count, and the summary itself never reads Orca.
+  assert.deepEqual(await handle("status"), {
+    active: true, error: false, rules: [{ name: null, idleMinutes: 4, contextPercent: 60 }], off: [], watched: null,
+    compacting: [], soon: [], failed: [], last: null
+  });
+  assert.equal(calls.length, 0);
+
+  // The pass that sends /compact counts the chat as compacting.
+  await handle("tick");
+  assert.deepEqual(counts(await handle("status")), [["Synthetic session"], [], [], 1]);
+
+  // While the /compact turn runs, the chat says so in the panel and the summary.
+  input.page = {
+    working: true, latestTurn: { itemId: "compact-turn", turn: { startedAt: now, state: "running", userItemId: "compact-command" } },
+    items: [{ itemId: "compact-command", sequence: 7, body: { kind: "message", command: { name: "compact" } } }]
+  };
+  assert.deepEqual((await handle("state")).chats[0].status, { label: "Compacting now", tone: "scheduled" });
+  await handle("tick");
+  assert.deepEqual(counts(await handle("status")), [["Synthetic session"], [], [], 1]);
+
+  // Once it finishes with the provider marker, the chat counts as compacted.
+  const done = { ...once, startedAt: now - 60_000, completedAt: now - 30_000, userItemId: "compact-command" };
+  input.page = {
+    latestTurn: { itemId: "compact-turn", turn: done },
+    items: [
+      { itemId: "compact-command", sequence: 7, body: { kind: "message", command: { name: "compact" } } },
+      { itemId: "compact-turn", sequence: 8, body: { kind: "turn", ...done } },
+      { itemId: "marker", sequence: 9, body: { kind: "status", presentation: "compaction" }, turnScope: { kind: "turn", turnItemId: "compact-turn" } }
+    ]
+  };
+  await handle("tick");
+  let summary = await handle("status");
+  assert.deepEqual(counts(summary), [[], [], [], 1]);
+  assert.deepEqual(summary.last, { title: "Synthetic session", at: done.completedAt });
+
+  // A recent turn counts as due soon, with the time its idle wait ends.
+  const recent = { ...once, startedAt: now - 120_000, completedAt: now - 60_000 };
+  input.page = { latestTurn: { itemId: "recent-turn", turn: recent } };
+  input.options = { ...options, contextUsage: { current: { used: { ...options.contextUsage.current.used, capturedAt: recent.completedAt } } } };
+  await handle("tick");
+  summary = await handle("status");
+  assert.deepEqual(counts(summary), [[], ["Synthetic session"], [], 1]);
+  assert.equal(summary.soon[0].until, recent.completedAt + 4 * 60_000);
+
+  // A refused /compact counts as not run, on that pass and the passes after it.
+  answer = Promise.reject(Object.assign(new Error("Orca refused the request."), { refused: true }));
+  answer.catch(() => {});
+  input.compact = async () => answer;
+  input.page = { latestTurn: { itemId: "later-turn", turn: once } };
+  delete input.options;
+  const refusing = fixture(input);
+  await refusing.handle("tick");
+  assert.deepEqual(counts(await refusing.handle("status")), [[], [], ["Synthetic session"], 1]);
+  await refusing.handle("tick");
+  assert.deepEqual(counts(await refusing.handle("status")), [[], [], ["Synthetic session"], 1]);
+
+  // A pass that can't read Orca is reported, and turning automatic compaction off clears the summary.
+  input.verify = async () => { throw new Error("Could not connect to Orca."); };
+  const offline = fixture(input);
+  await assert.rejects(offline.handle("tick"));
+  assert.equal((await offline.handle("status")).error, true);
+  const off = fixture({ ...input, settings: DEFAULT_SETTINGS });
+  await off.handle("tick");
+  assert.equal((await off.handle("status")).active, false);
+});
+
+test("the status bar summary names the rules that apply", async () => {
+  const claudeOnly = fixture({
+    settings: { ...DEFAULT_SETTINGS, providerAutomatic: { claude: true }, providerPolicies: { claude: { idleMinutes: 4, contextPercent: 30 } } },
+    claim: assert.fail, compact: assert.fail
+  });
+  const first = await claudeOnly.handle("status");
+  assert.deepEqual([first.rules, first.off], [[{ name: "Claude", idleMinutes: 4, contextPercent: 30 }], []]);
+  const allButCodex = fixture({
+    settings: { ...DEFAULT_SETTINGS, automatic: true, providerAutomatic: { codex: false } },
+    claim: assert.fail, compact: assert.fail
+  });
+  const second = await allButCodex.handle("status");
+  assert.deepEqual([second.rules, second.off], [[{ name: null, idleMinutes: 4, contextPercent: 60 }], ["Codex"]]);
+});
+
 test("a chat whose one /compact didn't run says so, and a reply that refuses it is reported as refused", async () => {
   const attempts = new Set();
   const key = (chatId, turnId) => `${chatId}/${turnId}`;

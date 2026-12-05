@@ -50,6 +50,7 @@ function describeWorker(chat, rule, worker, job) {
 
 export function chatStatus(chat, rule, worker, job) {
   if (!chat.optedIn) return { label: "Excluded", tone: "off" };
+  if (chat.compacting) return { label: "Compacting now", tone: "scheduled" };
   const { label, match } = chat.evaluation;
   if (chat.lastCompact && (label === "Orchestration chat" || label === "Already compacted")) {
     return chat.lastCompact === "success" ? { label: "Compacted", tone: "done" } :

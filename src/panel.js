@@ -12,10 +12,13 @@
   const reset = $("reset");
   const cancel = $("cancel");
   const filter = $("filter");
-  const chatView = $("chat-view");
+  const viewIdle = $("view-idle");
+  const viewAll = $("view-all");
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const TAB_KEY = "idle-compaction-tab";
   const chatList = $("chats");
   const activity = $("activity-content");
-  const app = { value: null, provider: "", busy: false, policyDirty: false, activityDrawn: null, showAllChats: false };
+  const app = { value: null, provider: "", tab: "chats", busy: false, policyDirty: false, activityDrawn: null, showAllChats: false };
   // One icon per status tone (see chat-status.mjs), drawn in the tone's color. The label carries the meaning.
   const icons = {
     scheduled: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
@@ -72,7 +75,7 @@
     refresh.disabled = app.busy;
     preview.disabled = app.busy || !live || app.policyDirty;
     filter.disabled = app.busy || !live;
-    chatView.disabled = app.busy || !live;
+    viewIdle.disabled = viewAll.disabled = app.busy || !live;
     automatic.disabled = app.busy || !app.value?.auto.available;
     automaticReset.disabled = automatic.disabled;
     provider.disabled = app.busy || !app.value || app.policyDirty;
@@ -80,7 +83,9 @@
     inputContext.disabled = app.busy || !app.value;
     save.disabled = app.busy || !app.value || !app.policyDirty;
     save.hidden = !app.policyDirty;
-    reset.disabled = app.busy || !app.value || app.policyDirty;
+    reset.disabled = app.busy || !app.value;
+    if (app.policyDirty) reset.hidden = true;
+    $("policy-scope").hidden = app.policyDirty;
     cancel.disabled = app.busy || !app.value;
     cancel.hidden = !app.policyDirty;
     for (const checkbox of chatList.querySelectorAll("input")) checkbox.disabled = app.busy;
@@ -162,16 +167,6 @@
     return value.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
   }
 
-  function sameName(a, b) {
-    return a === b || (plainName(a) !== "" && plainName(a) === plainName(b));
-  }
-
-  // A worktree named like its project adds nothing under the project's heading. That includes a
-  // branch-style name such as "codex/sample-app" under "sample-app".
-  function repeatsProject(workspace, project) {
-    return sameName(workspace, project) || sameName(workspace.split("/").pop(), project);
-  }
-
   function statusIcon(tone) {
     const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     icon.setAttribute("viewBox", "0 0 24 24");
@@ -181,7 +176,7 @@
     return icon;
   }
 
-  function chatBody(chat, project) {
+  function chatBody(chat) {
     const body = node("div", "chat-body");
     const message = chat.status ?? chat.evaluation;
     const tone = message.tone ?? "unknown";
@@ -191,17 +186,29 @@
       label.dataset.until = message.wait.until;
       label.dataset.then = message.wait.then;
     }
+    // Below its threshold, the context bar's mark already shows how far the chat has to go. The words stay for
+    // screen readers, and a hint still shows.
+    const below = tone === "below";
+    if (below) label.classList.add("sr-only");
     const text = node("span");
     text.append(label);
-    if (message.hint) text.append(node("span", "status-hint", ` · ${message.hint}`));
+    if (message.hint) text.append(node("span", "status-hint", below ? message.hint : ` · ${message.hint}`));
+    // The chat is selected, but its provider's automatic switch is off. Name the provider and lead to that switch.
+    if (message.label === "Automatic compaction off" && chat.provider) {
+      const name = providerName(chat.provider);
+      label.textContent = `Automatic off for ${name}`;
+      const show = node("button", "status-link", "Show setting");
+      show.type = "button";
+      show.setAttribute("aria-label", `Show the automatic compaction setting for ${name}`);
+      show.addEventListener("click", () => showAutomatic(chat.provider));
+      text.append(" · ", show);
+    }
     status.append(statusIcon(tone), text);
+    if (below && !message.hint) status.classList.add("sr-only");
     status.title = chat.evaluation.detail;
-    // The model has its own column in a wide panel. A narrow one shows it here, before the worktree.
-    const meta = node("small", "chat-meta");
-    const model = node("span", "meta-model", modelName(chat));
-    if (chat.model) model.title = chat.model.id;
-    meta.append(model);
-    if (!repeatsProject(chat.workspace, project)) meta.append(node("span", "meta-place", chat.workspace));
+    // The model has its own column in a wide panel. A narrower one shows it here, under the status.
+    const meta = node("small", "chat-meta", modelName(chat));
+    if (chat.model) meta.title = chat.model.id;
     body.append(status, meta);
     return body;
   }
@@ -251,7 +258,7 @@
     return [...projects.values()];
   }
 
-  function chatRow(chat, project) {
+  function chatRow(chat) {
     const row = node("li", "chat");
     row.dataset.tone = (chat.status ?? chat.evaluation).tone ?? "unknown";
     const label = node("label", "chat-label");
@@ -268,16 +275,16 @@
     label.append(check, name);
 
     const usage = node("div", "usage");
+    let bar = null;
     if (chat.percentage !== null && chat.percentage !== undefined) {
-      const meter = node("progress", "meter");
-      meter.max = 100;
-      meter.value = Math.min(chat.percentage, 100);
-      meter.setAttribute("aria-label", `${chat.title} context usage`);
+      const threshold = (chat.policyOverride ?? app.value.settings).contextPercent;
+      const over = chat.percentage >= threshold;
       // The visible percentage should cross an integer threshold when the policy does.
       const text = `${chat.estimated ? "≈" : ""}${Math.floor(chat.percentage)}%`;
       usage.classList.toggle("last-known", !chat.contextFresh);
-      usage.append(meter, node("span", "percent", text));
+      usage.append(node("span", over ? "percent over" : "percent", text));
       usage.title = chat.contextFresh ? "Context usage" : "Last reported context";
+      bar = contextBar(chat, threshold, over);
     } else {
       const unknown = node("span", "no-context", "—");
       unknown.setAttribute("aria-hidden", "true");
@@ -285,7 +292,7 @@
       usage.title = "Context unknown";
     }
 
-    const body = chatBody(chat, project);
+    const body = chatBody(chat);
     if (chat.worker) {
       const toggle = node("label", "worker-toggle");
       const box = node("input");
@@ -305,24 +312,38 @@
       }
     }
     row.append(label, modelCell(chat), idleCell(chat), usage, body);
+    if (bar) row.append(bar);
+    // With nothing to show under its name, a narrow row keeps its numbers on the name's line.
+    if (body.querySelector(".chat-status.sr-only") && !chat.worker) row.classList.add("quiet");
     return row;
+  }
+
+  // The chat's context use as a bar across the row, with a mark where its rule starts compacting. The fill turns
+  // warm once it passes the mark. The percentage beside the name already says the number, so the bar is hidden
+  // from screen readers.
+  function contextBar(chat, threshold, over) {
+    const bar = node("div", `context-bar${over ? " over" : ""}${chat.contextFresh ? "" : " last-known"}`);
+    bar.setAttribute("aria-hidden", "true");
+    bar.title = `${Math.floor(chat.percentage)}% of context used · compacts from ${threshold}%`;
+    const fill = node("span", "context-fill");
+    fill.style.width = `${Math.min(Math.max(chat.percentage, 0), 100)}%`;
+    const mark = node("span", "context-mark");
+    mark.style.left = `${Math.min(Math.max(threshold, 0), 100)}%`;
+    bar.append(fill, mark);
+    return bar;
   }
 
   function drawChats() {
     if (!app.value) return;
-    const selected = app.provider;
-    const name = providerName(selected);
-    const allChats = selected ? `${name} chats` : "Workspace chats";
-    const idleChats = selected ? `Idle ${name} chats` : "Idle chats";
-    $("chats-heading").textContent = app.showAllChats ? allChats : idleChats;
-    chatView.textContent = app.showAllChats ? "Show idle chats" : "Show all chats";
+    viewIdle.setAttribute("aria-pressed", String(!app.showAllChats));
+    viewAll.setAttribute("aria-pressed", String(app.showAllChats));
     if (!app.value.runtime.scannedAt) {
       notice("worker-warning", "");
       $("count").textContent = "Chat list unavailable";
       chatList.replaceChildren(node("li", "empty", "Refresh to try again."));
       return;
     }
-    const chats = selected ? app.value.chats.filter(chat => chat.provider === selected) : app.value.chats;
+    const chats = app.value.chats;
     const listed = app.showAllChats ? chats : chats.filter(chat => chat.idle);
     const query = filter.value.toLocaleLowerCase().trim();
     const shown = listed.filter(chat => [
@@ -333,7 +354,8 @@
     notice("worker-warning", unverified ? `Skipping ${plural(unverified, "selected chat")} until Orca can verify worker status.` : "");
     const selectedCount = shown.filter(chat => chat.optedIn).length;
     const matches = shown.filter(chat => chat.evaluation.match).length;
-    const counts = [query ? `${shown.length} of ${plural(listed.length, "chat")}` : plural(listed.length, "chat")];
+    const kind = app.showAllChats ? "chat" : "idle chat";
+    const counts = [query ? `${shown.length} of ${plural(listed.length, kind)}` : plural(listed.length, kind)];
     if (selectedCount < shown.length) counts.push(`${selectedCount}\u00a0selected`);
     if (matches) counts.push(plural(matches, "match", "matches"));
     if (!app.showAllChats) {
@@ -351,12 +373,12 @@
         heading.id = `chat-project-${index}`;
         const rows = node("ul", "project-chats");
         rows.setAttribute("aria-labelledby", heading.id);
-        rows.append(...project.chats.map(chat => chatRow(chat, project.name)));
+        rows.append(...project.chats.map(chatRow));
         group.append(heading, rows);
         chatList.append(group);
       });
       if (!shown.length) {
-        let empty = selected ? `No open ${name} chats in local workspaces.` : "No open local workspace chats.";
+        let empty = "No open local workspace chats.";
         if (query && listed.length) empty = "No chats match your search.";
         else if (!app.showAllChats && chats.length) empty = "No idle chats right now.";
         chatList.append(node("li", "empty", empty));
@@ -366,18 +388,14 @@
     tick();
   }
 
-  function activityList(name, label, length) {
+  function activityList(name, label) {
     const list = node("ul", name);
     list.setAttribute("aria-label", label);
-    if (length > 3) {
-      list.tabIndex = 0;
-      list.dataset.focusKey = name;
-    }
     return list;
   }
 
   function eventList(entries) {
-    const list = activityList("events", "Recent compactions", entries.length);
+    const list = activityList("events", "Recent compactions");
     for (const event of entries) {
       const entry = node("li", "event");
       const head = node("p", "event-head");
@@ -390,19 +408,25 @@
     return list;
   }
 
+  // The dry run's time and counts go in the tab's heading, and its chats in a list under it. Before the first one,
+  // the heading says what a dry run does.
   function drawDryRun(dryRun) {
+    const caption = $("run-caption");
+    caption.classList.toggle("warning", Boolean(dryRun?.error));
+    $("run-time").textContent = dryRun ? timeLabel(dryRun.at) : "";
+    preview.setAttribute("aria-label", dryRun ? "Run the dry run again" : "Run a dry run");
+    if (!dryRun) {
+      caption.textContent = "See which chats match their rule now, without sending anything.";
+      return;
+    }
     const matched = dryRun.entries.filter(item => item.matchesPolicy);
     const skipped = dryRun.entries.filter(item => !item.matchesPolicy);
     const total = dryRun.entries.length;
-    const caption = dryRun.error ?? (total
+    caption.textContent = dryRun.error ?? (total
       ? `${plural(matched.length, "match", "matches")} · ${skipped.length} skipped · 0 commands sent`
       : "No chats selected · 0 commands sent");
-    const head = node("p", "run-head");
-    head.append(node("strong", "", `${dryRun.provider ? providerName(dryRun.provider) : "All providers"} dry run`),
-      node("time", "", timeLabel(dryRun.at)));
-    activity.append(head, node("p", dryRun.error ? "run-caption warning" : "run-caption", caption));
     if (!total) return;
-    const list = activityList("run-list", "Dry run by chat", total);
+    const list = activityList("run-list", "Dry run by chat");
     for (const item of [...matched, ...skipped]) {
       const entry = node("li", item.matchesPolicy ? "matched" : "");
       entry.append(node("strong", "", item.title), node("small", "", item.detail));
@@ -413,30 +437,39 @@
 
   function drawActivity() {
     const { dryRun, activity: evidence } = app.value;
-    const selected = app.provider;
-    const shownRun = dryRun && (!selected || dryRun.provider === selected) ? dryRun : null;
-    const journal = evidence.filter(event => !selected || event.provider === selected).slice(0, 12);
+    const journal = evidence.slice(0, 12);
     // Preserve the reader's place on refresh when the results are the same.
-    const drawn = JSON.stringify([selected, shownRun, journal]);
+    const drawn = JSON.stringify([dryRun, journal]);
     if (drawn === app.activityDrawn) return;
     app.activityDrawn = drawn;
-    $("activity-card").hidden = !shownRun && !journal.length;
     redraw(activity, () => {
       activity.replaceChildren();
-      if (shownRun) drawDryRun(shownRun);
-      if (!journal.length) return;
-      if (shownRun) activity.append(node("h3", "", "Recent compactions"));
-      activity.append(eventList(journal));
+      drawDryRun(dryRun);
+      activity.append(node("h3", "", "Recent compactions"));
+      activity.append(journal.length ? eventList(journal) : node("p", "empty-note", "None yet."));
     });
   }
 
-  function drawPolicy() {
-    const { settings, providers } = app.value;
+  function listNames(names) {
+    return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names.join("");
+  }
+
+  // Whether a provider's chats compact automatically, or chats by default for "".
+  function automaticOn(id) {
+    const { auto } = app.value;
+    if (!auto.available) return false;
+    return id && Object.hasOwn(auto.overrides, id) ? auto.overrides[id] : auto.enabled;
+  }
+
+  // The provider buttons choose whose rule the card shows and whose chats the list shows. A dot marks each one
+  // that compacts automatically, so that shows without choosing it.
+  function drawProviders() {
+    const { providers } = app.value;
     if (!providers.some(({ id }) => id === app.provider)) app.provider = "";
     const choices = $("provider-options");
     redraw(choices, () => {
       choices.replaceChildren();
-      for (const { id, label } of [{ id: "", label: "All providers" }, ...providers]) {
+      for (const { id, label } of [{ id: "", label: "Default" }, ...providers]) {
         const option = node("label", "provider-choice");
         const radio = node("input", "sr-only");
         radio.type = "radio";
@@ -444,31 +477,90 @@
         radio.value = id;
         radio.checked = id === app.provider;
         radio.dataset.focusKey = `provider:${id}`;
-        option.append(radio, node("span", "", label));
+        const chip = node("span", "chip");
+        if (automaticOn(id)) {
+          const dot = node("span", "auto-dot");
+          dot.setAttribute("aria-hidden", "true");
+          chip.append(dot, label, node("span", "sr-only", ", compacts automatically"));
+          option.title = id ? `${label} chats compact automatically` : "Chats compact automatically by default";
+        } else {
+          chip.append(label);
+        }
+        option.append(radio, chip);
         choices.append(option);
       }
     });
-    const override = Object.hasOwn(settings.providerPolicies, app.provider) ? settings.providerPolicies[app.provider] : null;
+  }
+
+  // The rule reads as a sentence, with its two numbers as fields.
+  function drawRule() {
+    const { settings, providers } = app.value;
+    const selected = app.provider;
+    const override = Object.hasOwn(settings.providerPolicies, selected) ? settings.providerPolicies[selected] : null;
     const rule = override ?? settings;
     inputIdle.value = rule.idleMinutes;
     inputContext.value = rule.contextPercent;
     reset.hidden = !override;
-    $("policy-scope").textContent = app.provider && !override ? "Using default rule" : "";
+    $("rule-lead").textContent = selected ? `Compact ${providerName(selected)} chats after` : "Compact chats after";
+    let scope = selected && !override ? "Uses the default rule." : "";
+    if (!selected) {
+      const own = providers.filter(({ id }) => Object.hasOwn(settings.providerPolicies, id)).map(({ label }) => label);
+      if (own.length) scope = `${listNames(own)} ${own.length === 1 ? "has its own rule" : "have their own rules"}.`;
+    }
+    $("policy-scope").textContent = scope;
+  }
+
+  function drawPolicy() {
+    drawProviders();
+    drawRule();
+  }
+
+  // Shows a tab and remembers it for the next time the panel opens.
+  function selectTab(name, focus = false) {
+    app.tab = name;
+    for (const tab of tabs) {
+      const selected = tab.dataset.tab === name;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      $(tab.getAttribute("aria-controls")).hidden = !selected;
+      if (selected && focus) tab.focus();
+    }
+    try {
+      localStorage.setItem(TAB_KEY, name);
+    } catch {}
+  }
+
+  function savedTab() {
+    try {
+      return localStorage.getItem(TAB_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  // Opens the provider's rule on the Rules tab and moves focus to its automatic switch.
+  function showAutomatic(id) {
+    app.provider = id;
+    drawPolicy();
+    drawAutomatic();
+    selectTab("rules");
+    automatic.scrollIntoView({ block: "nearest" });
+    automatic.focus({ preventScroll: true });
   }
 
   function drawAutomatic() {
-    const { auto } = app.value;
+    const { auto, providers } = app.value;
     const selected = app.provider;
     const hasOverride = selected && Object.hasOwn(auto.overrides, selected);
-    automatic.checked = auto.available && (hasOverride ? auto.overrides[selected] : auto.enabled);
+    automatic.checked = automaticOn(selected);
     automaticReset.hidden = !hasOverride;
-    const name = providerName(selected);
-    $("auto-label").textContent = selected ? `Automatic compaction for ${name}` : "Automatic compaction by default";
+    $("auto-label").textContent = selected ? `Compact ${providerName(selected)} chats automatically` : "Compact automatically";
     const notes = [];
     if (selected && !hasOverride) notes.push("Uses the default setting.");
     if (!selected) {
-      const exceptions = Object.keys(auto.overrides).filter(id => auto.overrides[id] !== auto.enabled);
-      if (exceptions.length) notes.push(`${auto.enabled ? "Off" : "On"} for ${exceptions.map(providerName).join(", ")}.`);
+      const exceptions = providers.filter(({ id }) => Object.hasOwn(auto.overrides, id) && auto.overrides[id] !== auto.enabled)
+        .map(({ label }) => label);
+      if (exceptions.length) notes.push(`${auto.enabled ? "Off" : "On only"} for ${listNames(exceptions)}.`);
     }
     if (automatic.checked) notes.push("Checks every 30 sec.");
     $("auto-reason").textContent = auto.available ? notes.join(" ") : "Automatic compaction unavailable.";
@@ -481,7 +573,8 @@
     setConnection(data.runtime.error ?? (ready
       ? `Orca ${data.runtime.version} · refreshed ${timeLabel(data.runtime.scannedAt)}`
       : "Live status unavailable"), ready && !data.runtime.error);
-    if (!app.policyDirty) drawPolicy();
+    drawProviders();
+    if (!app.policyDirty) drawRule();
     drawAutomatic();
     notice("feedback", "");
     drawChats();
@@ -498,9 +591,6 @@
       if (payload?.action === "policy" || payload?.action === "provider-policy") app.policyDirty = false;
       app.busy = false;
       draw();
-      if (action === "dry-run" && !$("activity-card").hidden && window.matchMedia("(max-width: 799px)").matches) {
-        $("activity-heading").focus();
-      }
     } catch (error) {
       app.busy = false;
       const message = error.message || "Could not reach the local companion.";
@@ -510,7 +600,6 @@
       } else {
         app.value = null;
         app.activityDrawn = null;
-        $("activity-card").hidden = true;
         notice("worker-warning", "");
         chatList.replaceChildren();
         $("count").textContent = "";
@@ -537,9 +626,6 @@
     app.provider = event.target.value;
     drawPolicy();
     drawAutomatic();
-    chatList.scrollTop = 0;
-    drawChats();
-    drawActivity();
   });
   reset.addEventListener("click", () => {
     run("settings", { action: "provider-policy", provider: app.provider, rule: null });
@@ -559,10 +645,25 @@
       : { action: "policy", ...rule });
   });
   filter.addEventListener("input", drawChats);
-  chatView.addEventListener("click", () => {
-    app.showAllChats = !app.showAllChats;
-    drawChats();
-  });
+  for (const button of [viewIdle, viewAll]) {
+    button.addEventListener("click", () => {
+      app.showAllChats = button === viewAll;
+      drawChats();
+    });
+  }
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => selectTab(tab.dataset.tab));
+    // Arrow keys, Home and End move between tabs, as in other tab lists.
+    tab.addEventListener("keydown", event => {
+      const index = tabs.indexOf(tab);
+      const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      selectTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
+    });
+  }
+  const saved = savedTab();
+  selectTab(tabs.some(tab => tab.dataset.tab === saved) ? saved : "chats");
   automatic.addEventListener("change", () => run("settings", app.provider
     ? { action: "provider-automatic", provider: app.provider, value: automatic.checked }
     : { action: "automatic", value: automatic.checked }));
@@ -570,7 +671,7 @@
     run("settings", { action: "provider-automatic", provider: app.provider, value: null });
   });
   refresh.addEventListener("click", () => run("state"));
-  preview.addEventListener("click", () => run("dry-run", { provider: app.provider || null }));
+  preview.addEventListener("click", () => run("dry-run", {}));
   run("state");
   setInterval(() => {
     const focused = document.activeElement;

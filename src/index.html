@@ -18,56 +18,62 @@
       <button type="button" id="refresh" class="button small">Refresh</button>
     </header>
 
-    <section class="policy card" aria-labelledby="policy-heading">
+    <div class="tabs" role="tablist" aria-label="Idle Compaction">
+      <button type="button" class="tab" role="tab" id="tab-chats" data-tab="chats" aria-controls="panel-chats" aria-selected="true">Chats</button>
+      <button type="button" class="tab" role="tab" id="tab-rules" data-tab="rules" aria-controls="panel-rules" aria-selected="false" tabindex="-1">Rules</button>
+      <button type="button" class="tab" role="tab" id="tab-activity" data-tab="activity" aria-controls="panel-activity" aria-selected="false" tabindex="-1">Activity</button>
+    </div>
+    <p id="feedback" class="callout" role="status" hidden></p>
+
+    <section id="panel-chats" class="inventory card" role="tabpanel" aria-labelledby="tab-chats">
       <div class="section-head">
-        <h2 id="policy-heading">Idle policy</h2>
-        <button type="button" id="preview" class="button primary" disabled>Dry run</button>
+        <label class="search" for="filter">
+          <span class="sr-only">Search chats</span>
+          <input type="search" id="filter" placeholder="Search chats">
+        </label>
+        <div class="view-switch" role="group" aria-label="Chats to list">
+          <button type="button" id="view-idle" aria-controls="chats" aria-pressed="true" disabled>Idle</button>
+          <button type="button" id="view-all" aria-controls="chats" aria-pressed="false" disabled>All</button>
+        </div>
+        <p id="count"></p>
       </div>
+      <p id="worker-warning" class="callout" role="status" hidden></p>
+      <ul id="chats" class="chats" aria-label="Live chat status by project"></ul>
+    </section>
+
+    <section id="panel-rules" class="policy card" role="tabpanel" aria-labelledby="tab-rules" hidden>
       <form id="policy">
         <fieldset id="provider" aria-describedby="policy-scope" disabled>
-          <legend>Provider</legend>
+          <legend class="sr-only">Rule for</legend>
           <div id="provider-options"></div>
         </fieldset>
-        <label>Idle for <span class="numeric"><input type="number" id="idle" min="1" max="180" step="1" inputmode="numeric" required disabled><span>min</span></span></label>
-        <label>Minimum context <span class="numeric"><input type="number" id="context" min="1" max="100" step="1" inputmode="numeric" required disabled><span>%</span></span></label>
-        <div class="form-actions">
-          <button type="submit" id="save" class="button" hidden disabled>Save policy</button>
-          <button type="button" id="reset" class="button" hidden>Use default rule</button>
-          <button type="button" id="cancel" class="button" hidden>Cancel</button>
+        <p class="rule"><span id="rule-lead">Compact chats after</span> <span class="rule-part"><input type="number" id="idle" min="1" max="180" step="1" inputmode="numeric" aria-label="Minutes idle" required disabled> min idle</span> <span class="rule-part">at <input type="number" id="context" min="1" max="100" step="1" inputmode="numeric" aria-label="Percent of context used" required disabled>% context or more</span></p>
+        <div class="rule-note">
           <span id="policy-scope" class="hint"></span>
+          <button type="button" id="reset" class="status-link" hidden>Use default rule</button>
+          <button type="submit" id="save" class="button small primary" hidden disabled>Save</button>
+          <button type="button" id="cancel" class="button small" hidden>Cancel</button>
         </div>
       </form>
       <div class="auto-controls">
         <label class="auto-toggle">
-          <input type="checkbox" id="automatic" aria-describedby="auto-reason" disabled>
-          <span id="auto-label">Default automatic compaction</span>
+          <input type="checkbox" role="switch" id="automatic" aria-describedby="auto-reason" disabled>
+          <span id="auto-label">Compact automatically</span>
         </label>
-        <button type="button" id="auto-reset" class="button small" aria-label="Use default automatic compaction setting" hidden>Use default setting</button>
+        <p class="auto-note"><span id="auto-reason"></span><button type="button" id="auto-reset" class="status-link" aria-label="Use the default automatic compaction setting" hidden>Use default setting</button></p>
       </div>
-      <p id="auto-reason" class="hint"></p>
     </section>
 
-    <div class="workspace-grid">
-      <section class="inventory card" aria-labelledby="chats-heading">
-        <div class="section-head">
-          <h2 id="chats-heading">Idle chats</h2>
-          <button type="button" id="chat-view" class="button small" aria-controls="chats" disabled>Show all chats</button>
-          <p id="count"></p>
-          <label class="search" for="filter">
-            <span class="sr-only">Search chats</span>
-            <input type="search" id="filter" placeholder="Search chats">
-          </label>
+    <section id="panel-activity" class="activity card" role="tabpanel" aria-labelledby="tab-activity" hidden>
+      <div class="section-head">
+        <div>
+          <h2 class="run-title">Dry run <time id="run-time"></time></h2>
+          <p id="run-caption" aria-live="polite"></p>
         </div>
-        <p id="feedback" class="callout" role="status" hidden></p>
-        <p id="worker-warning" class="callout" role="status" hidden></p>
-        <ul id="chats" class="chats" aria-label="Live chat status by project"></ul>
-      </section>
-
-      <section id="activity-card" class="activity card" aria-labelledby="activity-heading" hidden>
-        <h2 id="activity-heading" tabindex="-1">Activity</h2>
-        <div id="activity-content" aria-live="polite"></div>
-      </section>
-    </div>
+        <button type="button" id="preview" class="button small" aria-label="Run a dry run" disabled>Run</button>
+      </div>
+      <div id="activity-content"></div>
+    </section>
   </main>
 </body>
 </html>

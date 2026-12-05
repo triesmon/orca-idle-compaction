@@ -61,6 +61,8 @@ async function inspect(agent, read, inventory, { afterCompactAttempt = false } =
     const events = compactionEvents(page);
     const lastCompact = lastCommand === "compact"
       ? events.find(event => event.turnId === page.latestTurn?.itemId)?.kind ?? "unconfirmed" : null;
+    // The latest turn is a /compact that hasn't ended yet.
+    const compacting = lastCommand === "compact" && Boolean(turn) && !["completed", "interrupted"].includes(turn.state);
     const candidateBlock =
       (lastCommand === "compact" ? { label: "Already compacted", detail: "Waits for another chat turn." } : null) ??
       (usage.percentage === null || !usage.fresh ?
@@ -78,7 +80,7 @@ async function inspect(agent, read, inventory, { afterCompactAttempt = false } =
       // What would hold a worker's chat back if it were any other chat.
       chatBlock: block?.label === "Orchestration chat" ? blockWith(new Map()) : undefined,
       coordinate: { fence: page.fence, liveCursor: page.liveCursor, turnId: page.latestTurn?.itemId },
-      completedAt: turn?.completedAt, lastCompact,
+      completedAt: turn?.completedAt, lastCompact, compacting,
       canCompactManually: options?.conversationCommands?.includes("compact") === true &&
         handoff?.owner === "native" && handoff.phase === "idle",
       evidence: events.map(event => ({
@@ -188,6 +190,9 @@ export function createService(storage, api = runtime) {
   let snapshot;
   let stateError = null;
   let lastDryRun = null;
+  // The scheduler's last read of the chats it compacts automatically, which the status bar summarizes. `sent` is
+  // the chat that pass sent /compact to, with Orca's answer.
+  let lastPass = null;
   let chain = Promise.resolve();
   const automaticActivity = [];
   const canSend = typeof api.compact === "function" && typeof api.claim === "function";
@@ -242,15 +247,15 @@ export function createService(storage, api = runtime) {
     return [...ids].map(id => ({ id, label: PROVIDER_LABELS.get(id) ?? id }));
   }
 
-  function view(settings) {
+  // Each chat's evaluation and status under the given settings, from one read of Orca.
+  function describeChats(source, settings, now = Date.now()) {
     const isSelected = chatSelection(settings);
-    const { idleMinutes, contextPercent, providerPolicies } = settings;
+    const { idleMinutes, contextPercent } = settings;
     const defaults = { idleMinutes, contextPercent };
-    const now = Date.now();
-    const chats = (snapshot?.chats ?? []).map(({ evidence, updatedAt, coordinate, completedAt, chatBlock, ...row }) => {
+    return (source?.chats ?? []).map(({ evidence, updatedAt, coordinate, completedAt, chatBlock, ...row }) => {
       const policyOverride = providerRule(settings, row.provider);
-      const worker = canRelease && snapshot.workers.find(candidate => candidate.id === row.id);
-      const assignment = worker || snapshot.exitedWorkers.get(row.id);
+      const worker = canRelease && source.workers.find(candidate => candidate.id === row.id);
+      const assignment = worker || source.exitedWorkers.get(row.id);
       const job = assignment && settings.managedWorkers[assignment.dispatchId];
       const managed = managedWorkerMatches(assignment, job);
       const selected = { ...row, block: blockFor({ ...row, chatBlock }, worker, job), optedIn: isSelected(row.id) };
@@ -264,6 +269,12 @@ export function createService(storage, api = runtime) {
         worker: worker ? { dispatchId: worker.dispatchId, managed } : null
       };
     });
+  }
+
+  function view(settings) {
+    const { idleMinutes, contextPercent, providerPolicies } = settings;
+    const defaults = { idleMinutes, contextPercent };
+    const chats = describeChats(snapshot, settings);
     const activity = [...automaticActivity, ...(snapshot?.chats.flatMap(row => row.evidence ?? []) ?? [])]
       .sort((a, b) => b.at - a.at);
     return {
@@ -351,11 +362,31 @@ export function createService(storage, api = runtime) {
   }
 
   async function tick(settings) {
-    if (!canSend || !hasAutomaticPolicy(settings) || settings.selectedOnly?.length === 0) return;
+    if (!canSend || !hasAutomaticPolicy(settings) || settings.selectedOnly?.length === 0) {
+      lastPass = null;
+      return;
+    }
     const isSelected = chatSelection(settings);
-    const current = await fetchSnapshot(api,
-      row => isSelected(row.id) && automaticFor(settings, row.provider));
-    if (Object.keys(settings.managedWorkers).length && await tickManagedWorkers(settings, current)) return;
+    let current;
+    try {
+      current = await fetchSnapshot(api, row => isSelected(row.id) && automaticFor(settings, row.provider));
+    } catch (error) {
+      lastPass = { at: Date.now(), error: true };
+      throw error;
+    }
+    let sent = null;
+    try {
+      sent = await compactOne(settings, current);
+    } finally {
+      // Mark the chats already tried, as the panel does, once this pass no longer needs them.
+      await markAttempted(current.chats).catch(() => {});
+      lastPass = { at: Date.now(), error: false, source: current, sent };
+    }
+  }
+
+  // Sends at most one /compact, or releases one managed worker. Returns the chat it sent /compact to.
+  async function compactOne(settings, current) {
+    if (Object.keys(settings.managedWorkers).length && await tickManagedWorkers(settings, current)) return null;
     const { chats, runtimeId } = current;
     for (const chat of chats) {
       const worker = canRelease && current.workers.find(candidate => candidate.id === chat.id);
@@ -376,12 +407,47 @@ export function createService(storage, api = runtime) {
         const envelope = compactEnvelope(row.id, page.fence);
         submitted = true;
         const response = await sendCompact(api, runtimeId, envelope);
-        recordActivity(row, commandStatus(response));
-        return;
+        const outcome = commandStatus(response);
+        recordActivity(row, outcome);
+        return { id: row.id, kind: outcome.kind };
       } finally {
         if (!submitted) await release();
       }
     }
+    return null;
+  }
+
+  // What the status bar shows: the automatic rules, and from the scheduler's last pass, the chats compacting now,
+  // the ones due soon and the ones whose /compact didn't run. It reads nothing from Orca.
+  function automaticSummary(settings) {
+    const active = canSend && hasAutomaticPolicy(settings);
+    const pass = lastPass;
+    const known = [...new Set([...PROVIDER_LABELS.keys(), ...Object.keys(settings.providerPolicies),
+      ...Object.keys(settings.providerAutomatic), ...(pass?.source?.chats ?? []).map(chat => chat.provider).filter(Boolean)])];
+    const name = id => PROVIDER_LABELS.get(id) ?? id;
+    const defaults = { idleMinutes: settings.idleMinutes, contextPercent: settings.contextPercent };
+    const ruleFor = (label, rule) => ({ name: label, idleMinutes: rule.idleMinutes, contextPercent: rule.contextPercent });
+    const rules = settings.automatic
+      ? [ruleFor(null, defaults), ...known.filter(id => automaticFor(settings, id) && providerRule(settings, id))
+        .map(id => ruleFor(name(id), providerRule(settings, id)))]
+      : known.filter(id => automaticFor(settings, id)).map(id => ruleFor(name(id), providerRule(settings, id) ?? defaults));
+    const off = settings.automatic ? known.filter(id => !automaticFor(settings, id)).map(name) : [];
+    const summary = { active, error: pass?.error === true, rules, off, watched: null, compacting: [], soon: [], failed: [], last: null };
+    if (!active || !pass || pass.error) return summary;
+
+    const { sent } = pass;
+    const rows = describeChats(pass.source, settings, pass.at).filter(row => row.optedIn && row.automatic);
+    for (const row of rows) {
+      const { label, tone, wait } = row.status;
+      if (sent?.id === row.id) (["submitted", "queued"].includes(sent.kind) ? summary.compacting : summary.failed).push(row.title);
+      else if (label === "Compacting now") summary.compacting.push(row.title);
+      // A worker's attempt reads as unconfirmed while it runs, so only a /compact that didn't run counts as failed.
+      else if (label === "Compaction didn't run") summary.failed.push(row.title);
+      else if (tone === "scheduled" && label.startsWith("Compacting")) summary.soon.push({ title: row.title, until: wait?.until ?? null });
+    }
+    const last = pass.source.chats.flatMap(chat => chat.evidence ?? []).filter(event => event.kind === "success")
+      .sort((a, b) => b.at - a.at)[0];
+    return { ...summary, watched: rows.length, last: last ? { title: last.title, at: last.at } : null };
   }
 
   async function handle(action, input) {
@@ -407,6 +473,7 @@ export function createService(storage, api = runtime) {
       return { managed: true };
     }
     if (action === "tick") return tick(settings);
+    if (action === "status") return automaticSummary(settings);
     const managingWorker = action === "settings" && input?.action === "manage-worker";
     // A settings change redraws the panel from the last read, so read again once that is too old to evaluate.
     const expired = action === "settings" && (!snapshot || Date.now() - snapshot.scannedAt > POLL_MS);
@@ -456,12 +523,16 @@ export function createService(storage, api = runtime) {
   };
 }
 
-export function startScheduler(handle, log, interval = POLL_MS) {
+// Runs a pass every interval. After each one, `onPass` gets the summary the status bar shows.
+export function startScheduler(handle, log, interval = POLL_MS, onPass = null) {
   let pending = false;
   const timer = setInterval(() => {
     if (pending) return;
     pending = true;
-    handle("tick").catch(error => log(error.message)).finally(() => { pending = false; });
+    handle("tick").catch(error => log(error.message))
+      .then(() => onPass && handle("status").then(onPass))
+      .catch(error => log(error.message))
+      .finally(() => { pending = false; });
   }, interval);
   timer.unref();
   return () => clearInterval(timer);

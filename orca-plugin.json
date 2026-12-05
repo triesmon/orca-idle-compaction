@@ -4,13 +4,35 @@
   "id": "idle-compaction",
   "name": "Idle Compaction",
   "version": "0.2.0",
-  "description": "Sends /compact to Orca chats that sit idle with a large context, with rules per provider, a per-chat opt-out and a dry run.",
+  "description": "Sends /compact to Orca chats that sit idle with a large context, so the next turn starts from a summary instead of the whole history. Set a rule per provider, opt out any chat, and try it first with a dry run.",
   "author": {
     "name": "triesmon",
     "url": "https://github.com/triesmon"
   },
   "repository": "https://github.com/triesmon/orca-idle-compaction",
   "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Compact chats while they sit idle: the panel lists idle chats by project, each with its idle time, a context bar and a countdown to compaction"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-chats.png",
+      "alt": "Every idle chat at a glance: the Chats tab lists idle chats by project with model, idle time, a context bar and status, such as a countdown",
+      "caption": "Every idle chat, with its context use and what happens next"
+    },
+    {
+      "path": "assets/screenshot-rules.png",
+      "alt": "A rule for each provider: the Rules tab compacts Claude chats after 4 min idle at 30% context or more, with automatic compaction on",
+      "caption": "A rule and an on/off switch for each provider"
+    },
+    {
+      "path": "assets/screenshot-dry-run.png",
+      "alt": "Try it with a dry run: the Activity tab shows 2 matches, 6 skipped and 0 commands sent, with the reason for each chat",
+      "caption": "A dry run shows which chats match, without sending anything"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.281"
   },

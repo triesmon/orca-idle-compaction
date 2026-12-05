@@ -86,3 +86,13 @@ Checked on December 4, 2026 with Orca 1.4.288.
 - After installing, Orca reports Idle Compaction running with its existing approval. The scheduler sent `/compact` to an ordinary idle Claude chat 4 minutes 22 seconds after its turn ended. Orca accepted it, and the turn finished 52 seconds later with the provider marker. Context fell from 65% to 11%.
 - Not verified live: the chat was closed 22 minutes after its turn ended, before the fix was installed, and no other open Claude chat had only commands running. So the plugin has not yet sent `/compact` beside a running command, and that Orca accepts it there rests on the bundle reading above.
 - A limit, also read in the bundle and not seen live: Orca stops reporting a worker as live once its last status is 30 minutes old. A worker whose command runs quietly for that long then shows **Worker chat**, and the plugin leaves it alone until its next turn.
+
+## Status bar
+
+Checked on December 5, 2026 with Orca 1.4.288.
+
+- The status bar item now shows what automatic compaction is doing. After each pass it counts the chats compacting now, the ones due within their idle time, and the ones whose `/compact` didn't run, and its tooltip names them with the rules and the last compaction. It is hidden while automatic compaction is off, as before.
+- A status bar click needs a `commands` contribution. Read in the installed app bundle: an update keeps its approval only when it adds no capability, execution profile or contribution entry, so a click action would need approval again. The item only changes through `statusBar.update`, and both installs today kept their approval.
+- After installing, `orca plugin shot --status-bar` showed **Idle compaction on**. A read-only check found every selected Claude chat compacted, below 30% context, working or an exited worker, so nothing was due.
+- The 47 local tests pass, including the summary across a pass that sends `/compact`, a running and a finished compaction, a countdown, a refusal, an unreachable Orca and automatic compaction turned off.
+- Not seen live yet: the item's counts and warning, which need a chat that is due or whose `/compact` didn't run.
