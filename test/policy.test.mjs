@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createService, InputError } from "../src/service.mjs";
 import { readRuntime } from "../src/runtime.mjs";
-import { compactionEvents, evaluate, extractContext, workerInventory, DEFAULT_SETTINGS } from "../src/policy.mjs";
+import {
+  compactionEvents, confirmedWorkerCompact, evaluate, extractContext, workerInventory, DEFAULT_SETTINGS
+} from "../src/policy.mjs";
 import { chatStatus, countdown } from "../src/chat-status.mjs";
 
 const id = "10000000-0000-4000-8000-000000000001";
@@ -25,6 +27,18 @@ const liveRuntime = { runtimeId: "runtime", version: "1.4.282" };
 const emptyWorkerDock = {
   state: "monitoring", workerDock: { revision: "run:22", open: false }, supportsTaskStop: true, children: []
 };
+// What Orca reports for a chat whose last turn left a dev server running. A chat with no workers has no dock.
+const serverStarted = now - 2_400_000;
+const serverTask = {
+  id: "task-server", kind: "command", description: "Serve the build for review", state: "working",
+  startedAt: serverStarted, stoppable: true
+};
+const serverChild = {
+  id: "child-server", providerId: "task-server", kind: "command", description: "Serve the build for review",
+  state: "working", membership: "live", firstObservedAt: serverStarted, observedAt: serverStarted, stoppable: true,
+  invocation: { invocationId: "toolu_server", generation: 1 }
+};
+const serverOnly = { state: "monitoring", tasks: [serverTask], supportsTaskStop: true, children: [serverChild] };
 
 function fixture(override = {}) {
   let settings = override.settings ?? null;
@@ -37,6 +51,7 @@ function fixture(override = {}) {
   const api = {
     verify: override.verify ?? (async () => liveRuntime),
     claim: override.claim,
+    claimed: override.claimed,
     compact: override.compact,
     releaseWorker: override.releaseWorker,
     read: async (method, params, runtimeId) => {
@@ -320,6 +335,56 @@ test("the scheduler sends only when enabled and never retries an unconfirmed att
   assert.equal(commands.length, 1);
 });
 
+test("a chat whose one /compact didn't run says so, and a reply that refuses it is reported as refused", async () => {
+  const attempts = new Set();
+  const key = (chatId, turnId) => `${chatId}/${turnId}`;
+  const { handle } = fixture({
+    settings: { ...DEFAULT_SETTINGS, automatic: true },
+    claim: async (chatId, turnId) => {
+      if (attempts.has(key(chatId, turnId))) return null;
+      attempts.add(key(chatId, turnId));
+      return async () => attempts.delete(key(chatId, turnId));
+    },
+    claimed: async (chatId, turnId) => attempts.has(key(chatId, turnId)),
+    compact: async () => { throw Object.assign(new Error("Orca refused the request."), { refused: true }); }
+  });
+  assert.equal((await handle("state")).chats[0].status.label, "Compacting soon");
+  await handle("tick");
+  const result = await handle("dry-run");
+  const [chat] = result.chats;
+  assert.deepEqual(chat.status, { label: "Compaction didn't run", tone: "attention", hint: "Run /compact in this chat." });
+  assert.equal(chat.idle, true);
+  assert.equal(chat.evaluation.match, false);
+  assert.deepEqual(result.dryRun.entries.map(entry => [entry.matchesPolicy, entry.detail]),
+    [[false, "Compaction didn't run · Run /compact in this chat."]]);
+  assert.equal(result.activity[0].kind, "refused");
+
+  // Another turn clears it: the claim belongs to the earlier turn.
+  const moved = fixture({
+    settings: { ...DEFAULT_SETTINGS, automatic: true },
+    page: { latestTurn: { itemId: "later-turn", turn: once } },
+    claim: assert.fail, compact: assert.fail,
+    claimed: async (chatId, turnId) => attempts.has(key(chatId, turnId))
+  });
+  assert.equal((await moved.handle("state")).chats[0].status.label, "Compacting soon");
+});
+
+test("a settings change reads live state again once the last read is too old to evaluate", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { handle, calls } = fixture();
+  assert.equal((await handle("state")).chats[0].status.label, "Automatic compaction off");
+  let reads = calls.length;
+  let result = await handle("settings", { action: "policy", idleMinutes: 5, contextPercent: 60 });
+  assert.equal(calls.length, reads, "a recent read is reused");
+
+  t.mock.timers.tick(50_000);
+  result = await handle("settings", { action: "policy", idleMinutes: 6, contextPercent: 60 });
+  assert.ok(calls.length > reads, "an old read is replaced");
+  assert.equal(result.chats[0].idle, true);
+  assert.equal(result.chats[0].status.label, "Automatic compaction off");
+  assert.equal(result.settings.idleMinutes, 6);
+});
+
 test("a journal change in the last read releases the claim without submitting", async () => {
   let releases = 0;
   const { handle } = fixture({
@@ -354,6 +419,86 @@ test("a dock-only chat can compact unless the final journal read reports backgro
     await handle("tick");
     assert.equal(commands, expectedCommands);
     assert.equal(releasedClaims, 1 - expectedCommands);
+  }
+});
+
+test("a Claude chat with only background commands compacts, though Orca reports it as working", async () => {
+  const claude = { ...agent, agent: "claude", state: "working" };
+  const monitor = { ...serverChild, id: "child-monitor", providerId: "task-monitor", kind: "monitor", state: "monitoring" };
+  const beside = { backgroundTasks: serverOnly };
+  for (const [name, override, label] of [
+    ["a dev server", { agent: claude, page: beside }, "Matches policy"],
+    ["a monitor beside it", { agent: claude, page: { backgroundTasks: { ...serverOnly, children: [serverChild, monitor] } } }, "Matches policy"],
+    ["a worker dock beside it", { agent: claude, page: { backgroundTasks: { ...emptyWorkerDock, ...serverOnly } } }, "Matches policy"],
+    ["a row Orca already reports as done", { agent: { ...claude, state: "done" }, page: beside }, "Matches policy"],
+    // Orca refuses /compact for every other provider until the commands end.
+    ["another provider", { agent: { ...agent, state: "working" }, page: beside }, "Background commands"],
+    ["nothing in the background to explain working", { agent: claude }, "Working"],
+    ["only a worker dock to explain working", { agent: claude, page: { backgroundTasks: emptyWorkerDock } }, "Working"],
+    ["a turn running beside the server", { agent: claude, page: { ...beside, working: true } }, "Working"],
+    ["a prompt waiting beside the server", { agent: { ...claude, state: "waiting" }, page: beside }, "Needs input"],
+    ["a turn with no recorded ending", { agent: claude,
+      page: { ...beside, latestTurn: { itemId: "settled-turn", turn: { ...once, state: "running", outcome: undefined } } } },
+    "Idle state unconfirmed"]
+  ]) {
+    const compacts = label === "Matches policy";
+    let commands = 0;
+    const { handle } = fixture({
+      settings: { ...DEFAULT_SETTINGS, automatic: true }, ...override,
+      claim: async () => async () => {},
+      compact: async () => {
+        commands++;
+        return { ok: true, value: { state: "completed" } };
+      }
+    });
+    const [chat] = (await handle("state")).chats;
+    assert.equal(chat.evaluation.label, label, name);
+    assert.equal(chat.idle, compacts, name);
+    if (compacts) assert.equal(chat.status.label, "Compacting soon", name);
+    await handle("tick");
+    assert.equal(commands, compacts ? 1 : 0, name);
+  }
+});
+
+test("background agents, workflows, worker waits and unreadable reports hold a Claude chat back", async () => {
+  const claude = { ...agent, agent: "claude", state: "working" };
+  const beside = change => ({ ...serverOnly, children: [serverChild, { ...serverChild, id: "child-other", ...change }] });
+  const workerWait = { toolName: "Bash", input: "orca orchestration check --wait", basis: "reported", observedAt: now };
+  for (const [name, backgroundTasks] of [
+    ["a workflow", beside({ kind: "workflow" })],
+    ["a subagent", beside({ kind: "agent" })],
+    ["a kind Orca couldn't name", beside({ kind: "unknown" })],
+    ["a wait on Orca workers", beside({ operation: workerWait })],
+    ["a task that reports the tool it is running", beside({ operation: { toolName: "Read", basis: "reported", observedAt: now } })],
+    ["a command waiting on an answer", beside({ state: "waiting" })],
+    ["a command Orca can't verify", beside({ state: "unverifiable" })],
+    ["a finished task that still owns work", beside({ membership: "settled", state: "done" })],
+    ["a task Orca no longer counts as live", beside({ membership: "settled" })],
+    ["a workflow in the task list", { ...serverOnly, tasks: [serverTask, { ...serverTask, id: "task-other", kind: "workflow" }] }],
+    ["tasks with no children", { ...serverOnly, children: [] }],
+    ["an incomplete report", { ...serverOnly, incomplete: true }],
+    ["a state other than monitoring", { ...serverOnly, state: "working" }]
+  ]) {
+    let commands = 0;
+    let releasedClaims = 0;
+    const base = {
+      settings: { ...DEFAULT_SETTINGS, automatic: true }, agent: claude,
+      claim: async () => async () => { releasedClaims++; },
+      compact: async () => {
+        commands++;
+        return { ok: true, value: { state: "completed" } };
+      }
+    };
+    const blocked = fixture({ ...base, page: { backgroundTasks } });
+    const [chat] = (await blocked.handle("state")).chats;
+    assert.equal(chat.evaluation.label, "Background work", name);
+    assert.equal(chat.idle, false, name);
+    await blocked.handle("tick");
+    assert.equal(releasedClaims, 0, name);
+    // The same work turning up in the last read before sending stops the command.
+    await fixture({ ...base, page: { backgroundTasks: serverOnly }, thirdPage: { backgroundTasks } }).handle("tick");
+    assert.equal(commands, 0, name);
+    assert.equal(releasedClaims, 1, name);
   }
 });
 
@@ -501,6 +646,7 @@ test("every status has a tone, so the panel can color what will happen", () => {
     [blocked("Needs input"), "Needs input", "attention"],
     [{ ...base, percentage: 20 }, "Needs 30% context", "below"],
     [blocked("Working"), "Working", "busy"],
+    [blocked("Background commands"), "Background commands", "busy"],
     [{ ...base, automatic: false }, "Automatic compaction off", "off"],
     [{ ...base, optedIn: false }, "Excluded", "off"],
     [blocked("Unsupported"), "/compact unavailable", "off"],
@@ -680,6 +826,137 @@ test("a success-shaped command turn needs a provider marker in its own turn scop
   assert.equal(compactionEvents({ items: [command, turn, marker] })[0].kind, "success");
 });
 
+test("a worker's compaction counts when it started inside the window, however long it ran", () => {
+  const attempt = { deadline: now, epoch: "epoch", sequence: 5, operation: "operation" };
+  const journal = turn => ({
+    liveCursor: { epoch: "epoch", sequence: 9 },
+    latestTurn: { itemId: "compact-turn", turn: { state: "completed", outcome: "success", userItemId: "orca:operation", ...turn } },
+    items: [
+      { itemId: "orca:operation", sequence: 6, body: { command: { name: "compact" } } },
+      { sequence: 8, body: { presentation: "compaction" }, turnScope: { turnItemId: "compact-turn" } }
+    ],
+    submissions: [{ clientMessageId: "operation", dispatchState: "accepted" }]
+  });
+  // Sent 95 s before the window closed and finished 21 s after it, as a large chat does.
+  assert.equal(confirmedWorkerCompact(journal({ startedAt: now - 95_000, completedAt: now + 21_000 }), attempt), true);
+  assert.equal(confirmedWorkerCompact(journal({ startedAt: now + 1, completedAt: now + 60_000 }), attempt), false);
+  assert.equal(confirmedWorkerCompact(journal({ completedAt: now - 1 }), attempt), false);
+  assert.equal(confirmedWorkerCompact(journal({ startedAt: now - 95_000, completedAt: now + 21_000, outcome: "failure" }), attempt), false);
+});
+
+test("a managed worker that left a command running compacts like any Claude chat and stays open", async () => {
+  const dispatchId = "ctx_bbbbbbbbbbbb";
+  const resource = {
+    id: "wtr_test", ownershipState: "owned", releaseState: "retained", retainedReason: "user_requested",
+    originDispatchId: dispatchId, ownerDispatchId: dispatchId, priorOwnerDispatchIds: [],
+    endpointIncarnation: `structured:${id}`
+  };
+  const job = { sessionId: id, resourceId: resource.id };
+  // Orca keeps a finished worker "working" while a command it started still runs, and names the command.
+  const stage = { worker: "succeeded", dispatch: "completed", detail: "settled", activity: "working",
+    backgroundWait: { since: once.completedAt, commands: ["Serve the build for review"] } };
+  const worker = { dispatchId, dispatchStatus: "completed", terminalState: "retained", workerState: "succeeded", resource,
+    projection: { provider: { id: "claude" }, host: { kind: "local", id: "local" }, liveness: { verdict: "live" }, stage } };
+  const staged = change => ({ ...worker, projection: { ...worker.projection, stage: { ...stage, ...change } } });
+  const roster = (...rows) => ({ workers: rows, page: { ...workers.page, total: rows.length } });
+  const managed = { ...DEFAULT_SETTINGS, providerAutomatic: { claude: true }, managedWorkers: { [dispatchId]: job } };
+  const serving = { ...agent, agent: "claude", state: "working" };
+  const start = (override = {}) => {
+    const claims = new Set();
+    const commands = [];
+    const run = fixture({
+      agent: serving, settings: managed, page: { backgroundTasks: serverOnly }, workers: roster(worker),
+      claim: async (_chat, turn) => {
+        if (claims.has(turn)) return null;
+        claims.add(turn);
+        return async () => { claims.delete(turn); };
+      },
+      claimed: async (_chat, turn) => claims.has(turn),
+      compact: async (_runtime, envelope) => {
+        commands.push(envelope.sessionId);
+        return { ok: true, value: { state: "completed" } };
+      },
+      // Closing the worker would end its command.
+      releaseWorker: assert.fail,
+      ...override
+    });
+    return { ...run, claims, commands };
+  };
+
+  const main = start();
+  const result = await main.handle("dry-run");
+  const [chat] = result.chats;
+  assert.deepEqual([chat.evaluation.label, chat.status.label, chat.idle, chat.worker],
+    ["Matches policy", "Compacting soon", true, { dispatchId, managed: true }]);
+  assert.equal(result.dryRun.entries[0].matchesPolicy, true);
+  await main.handle("tick");
+  assert.deepEqual(main.commands, [id]);
+  // No attempt is saved, because nothing waits on this compaction to close the worker.
+  assert.deepEqual(main.settings().managedWorkers, { [dispatchId]: job });
+  // The plugin tries once per turn. If that /compact didn't run, the panel says so.
+  await main.handle("tick");
+  assert.deepEqual(main.commands, [id]);
+  assert.deepEqual((await main.handle("state")).chats[0].status,
+    { label: "Compaction didn't run", tone: "attention", hint: "Run /compact in this chat." });
+
+  const low = { ...options, contextUsage: { current: { used: { ...options.contextUsage.current.used, percentage: 20 } } } };
+  const recent = { ...once, completedAt: now - 90_000 };
+  const workflow = { ...serverOnly, children: [serverChild, { ...serverChild, id: "child-workflow", kind: "workflow" }] };
+  const attempt = { deadline: now, epoch: "epoch", sequence: 3, operation: "earlier-attempt" };
+  const enrolledAs = entry => ({ settings: { ...managed, managedWorkers: entry ? { [dispatchId]: entry } : {} } });
+  for (const [name, override, label] of [
+    ["release is off for it", enrolledAs(null), "Worker release is off"],
+    ["it is enrolled under another resource", enrolledAs({ ...job, resourceId: "other" }), "Worker release is off"],
+    ["automatic compaction is off for Claude", { settings: { ...managed, providerAutomatic: {} } }, "Automatic compaction off"],
+    ["its chat is opted out", { settings: { ...managed, optedOut: [id] } }, "Excluded"],
+    ["its context is below the threshold", { options: low }, "Needs 60% context"],
+    ["its turn ended too recently", { agent: { ...serving, updatedAt: recent.completedAt },
+      page: { backgroundTasks: serverOnly, latestTurn: { itemId: "settled-turn", turn: recent } } }, /^Compacting in 2m (30|2\d)s$/],
+    // Orca names a workflow as a background wait too, so the chat's own report decides.
+    ["a workflow runs beside the command", { page: { backgroundTasks: workflow } }, "Background work"],
+    ["a turn is running", { page: { backgroundTasks: serverOnly, working: true } }, "Working"],
+    ["its last turn has no recorded ending", { page: { backgroundTasks: serverOnly,
+      latestTurn: { itemId: "settled-turn", turn: { ...once, state: "running", outcome: undefined } } } }, "Idle status unknown"],
+    ["Orca's chat list was cut short", { truncated: true }, "Worker status unknown"],
+    ["Orca names no command it waits on", { workers: roster(staged({ backgroundWait: undefined })) }, "Waiting for worker"],
+    ["its task didn't succeed", { workers: roster({ ...worker, workerState: "failed" }) }, "Waiting for worker"],
+    ["its dispatch is still open", { workers: roster({ ...worker, dispatchStatus: "dispatched" }) }, "Waiting for worker"],
+    ["an earlier compaction is still unconfirmed", enrolledAs({ ...job, attempt }), "Compaction unconfirmed"],
+    ["Orca has no current context reading", { options: { ...options, contextUsage: undefined } }, "Context usage unknown"],
+    ["its chat doesn't offer /compact", { options: { ...options, conversationCommands: [] } }, "/compact unavailable"]
+  ]) {
+    const held = start(override);
+    const { label: shown } = (await held.handle("state")).chats[0].status;
+    if (label instanceof RegExp) assert.match(shown, label, name);
+    else assert.equal(shown, label, name);
+    await held.handle("tick");
+    assert.deepEqual(held.commands, [], name);
+  }
+
+  // A workflow that starts between the check and the send stops the command and frees the turn.
+  let reads = 0;
+  const journal = { backgroundTasks: serverOnly };
+  const late = start({ page: journal, beforeHistoryRead: () => { if (++reads === 3) journal.backgroundTasks = workflow; } });
+  await late.handle("tick");
+  assert.deepEqual([late.commands, late.claims.size, reads], [[], 0, 3]);
+
+  // After the compaction, the command ends. The worker has no attempt to confirm, so it stays open.
+  const compactTurn = { itemId: "compact-turn", turn: { ...once, userItemId: "compact-command" } };
+  const ended = start({
+    agent: { ...agent, agent: "claude" },
+    page: { backgroundTasks: emptyWorkerDock, latestTurn: compactTurn, items: [
+      { itemId: "compact-command", sequence: 7, body: { command: { name: "compact" } } },
+      { itemId: "compact-turn", sequence: 8, body: { kind: "turn", ...compactTurn.turn } },
+      { itemId: "marker", sequence: 9, body: { kind: "status", presentation: "compaction" },
+        turnScope: { kind: "turn", turnItemId: "compact-turn" } }
+    ] },
+    workers: roster(staged({ activity: "done", backgroundWait: undefined }))
+  });
+  await ended.handle("tick");
+  assert.deepEqual(ended.commands, []);
+  assert.deepEqual((await ended.handle("state")).chats[0].status, { label: "Compacted", tone: "done" });
+});
+
 test("only an opted-in worker with the matching compact turn can be released", async () => {
   const dispatchId = "ctx_bbbbbbbbbbbb";
   const resource = {
@@ -694,15 +971,17 @@ test("only an opted-in worker with the matching compact turn can be released", a
   };
   let failFinalRead = true;
   let releasedClaims = 0;
+  let laterRoster = null;
   const commands = [];
   const releases = [];
   const ownership = { ...handoff };
-  const { handle, settings } = fixture({
+  const input = {
     agent: { ...agent, agent: "claude", updatedAt: completedAt },
     settings: { ...DEFAULT_SETTINGS, automatic: true, idleMinutes: 1 },
     page: journal,
     handoff: ownership,
     beforeHistoryRead: () => {
+      if (laterRoster) input.workers = laterRoster;
       if (failFinalRead && settings().managedWorkers[dispatchId]?.attempt) {
         failFinalRead = false;
         throw new Error("The final journal read timed out.");
@@ -724,7 +1003,8 @@ test("only an opted-in worker with the matching compact turn can be released", a
       releases.push(dispatch);
       return { state: "released" };
     }
-  });
+  };
+  const { handle, settings } = fixture(input);
   await handle("tick");
   assert.deepEqual(commands, []);
   await handle("settings", { action: "manage-worker", dispatchId, value: true });
@@ -759,11 +1039,22 @@ test("only an opted-in worker with the matching compact turn can be released", a
   journal.backgroundTasks = { ...emptyWorkerDock, incomplete: true };
   await handle("tick");
   assert.deepEqual(releases, []);
+  // A command the worker left running keeps it open, though the same chat could compact on its own.
+  journal.backgroundTasks = { ...emptyWorkerDock, ...serverOnly };
+  await handle("tick");
+  assert.deepEqual(releases, []);
   journal.backgroundTasks = emptyWorkerDock;
   ownership.owner = "unknown";
   await handle("tick");
   assert.deepEqual(releases, []);
   ownership.owner = "native";
+  // The worker changes hands while the scheduler reads the chats, so its second look at the roster stops it.
+  const roster = input.workers;
+  laterRoster = { ...roster, workers: [{ ...roster.workers[0], resource: { ...resource, ownerDispatchId: "ctx_cccccccccccc" } }] };
+  await handle("tick");
+  assert.deepEqual(releases, []);
+  laterRoster = null;
+  input.workers = roster;
   await handle("tick");
   assert.deepEqual(releases, [dispatchId]);
   assert.deepEqual(commands, [operation]);

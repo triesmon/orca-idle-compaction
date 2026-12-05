@@ -229,8 +229,12 @@ export function retainedClaudeWorkers(result) {
         resource.releaseState !== "retained" || resource.retainedReason !== "user_requested" ||
         resource.originDispatchId !== dispatchId || resource.ownerDispatchId !== dispatchId ||
         typeof resource.id !== "string" || resource.priorOwnerDispatchIds?.length !== 0) return [];
-    return [{ id, dispatchId, resourceId: resource.id, settled: row.dispatchStatus === "completed" &&
-      row.workerState === "succeeded" && projection.stage?.activity === "done" }];
+    const finished = row.dispatchStatus === "completed" && row.workerState === "succeeded";
+    const { activity, backgroundWait: wait } = projection.stage ?? {};
+    return [{ id, dispatchId, resourceId: resource.id, settled: finished && activity === "done",
+      // Orca keeps a finished worker "working" while commands it started still run, and names those commands.
+      backgroundWait: finished && activity === "working" && Number.isSafeInteger(wait?.since) &&
+        Array.isArray(wait.commands) && wait.commands.length > 0 }];
   });
 }
 
@@ -242,10 +246,12 @@ export function confirmedWorkerCompact(page, attempt) {
   if (page.liveCursor.epoch !== attempt.epoch) return false;
   const turn = page.latestTurn;
   const command = page.items.find(item => item.itemId === turn?.turn?.userItemId);
+  // The window limits when compaction starts. A large chat takes about two minutes to compact, so it can
+  // finish after the window closes.
   return command?.itemId === `orca:${attempt.operation}` && command.sequence > attempt.sequence &&
     command.body?.command?.name === "compact" &&
     turn.turn.state === "completed" && turn.turn.outcome === "success" &&
-    turn.turn.completedAt <= attempt.deadline &&
+    turn.turn.startedAt <= attempt.deadline &&
     page.submissions.some(row => row.clientMessageId === attempt.operation && row.dispatchState === "accepted") &&
     page.items.some(item => item.sequence > attempt.sequence && item.body?.presentation === "compaction" &&
       item.turnScope?.turnItemId === turn.itemId);
@@ -268,16 +274,43 @@ export function trustworthyPage(page, id, now) {
     Object.hasOwn(page, "nextQueuedMessageId") && Object.hasOwn(page, "backgroundTasks");
 }
 
-export function hasBackgroundWork(backgroundTasks) {
-  if (backgroundTasks === null) return false;
-  // Orca reports monitoring when the worker dock is present, even with no active work.
-  const dock = backgroundTasks?.workerDock;
-  const tasks = backgroundTasks?.tasks;
-  return backgroundTasks?.state !== "monitoring" || !dock?.revision ||
-    typeof dock.revision !== "string" || typeof dock.open !== "boolean" ||
-    (backgroundTasks.incomplete !== undefined && backgroundTasks.incomplete !== false) ||
-    !Array.isArray(backgroundTasks.children) || backgroundTasks.children.length !== 0 ||
-    (tasks !== undefined && (!Array.isArray(tasks) || tasks.length !== 0));
+// Orca runs /compact beside background tasks only in these providers' chats. It refuses the rest until the tasks end.
+const COMPACTS_BESIDE_TASKS = new Set(["claude"]);
+// Background work that runs no model: a shell command, such as a dev server, or a monitor.
+const PROCESS_KINDS = new Set(["command", "monitor"]);
+const PROCESS_STATES = new Set(["working", "monitoring"]);
+
+// A task that runs tools reports its current operation, and so does a command that waits on Orca workers.
+function runsNoModel(child) {
+  return PROCESS_KINDS.has(child?.kind) && PROCESS_STATES.has(child.state) && child.membership === "live" &&
+    child.operation === undefined;
+}
+
+// What a chat still has running once its turn ends: "none", "commands" when it is only shell commands and
+// monitors, or "agents" for subagents, workflows, a wait on workers and any report the plugin can't read.
+export function backgroundWork(backgroundTasks) {
+  if (backgroundTasks === null) return "none";
+  const { state, workerDock: dock, children, tasks = [], incomplete } = backgroundTasks ?? {};
+  if (state !== "monitoring" || !Array.isArray(children) || !Array.isArray(tasks) ||
+      (incomplete !== undefined && incomplete !== false)) return "agents";
+  if (!children.length) {
+    // With nothing running, Orca still reports monitoring when the worker dock is present.
+    return !tasks.length && typeof dock?.revision === "string" && dock.revision && typeof dock.open === "boolean"
+      ? "none" : "agents";
+  }
+  return children.every(runsNoModel) &&
+    tasks.every(task => PROCESS_KINDS.has(task?.kind) && PROCESS_STATES.has(task.state)) ? "commands" : "agents";
+}
+
+// Whether a chat's background work holds /compact back. With no provider, any background work does.
+export function backgroundBlocks(provider, backgroundTasks) {
+  const work = backgroundWork(backgroundTasks);
+  return work === "agents" || (work === "commands" && !COMPACTS_BESIDE_TASKS.has(provider));
+}
+
+// Orca reports a chat as working while its background commands run, even after its last turn has ended.
+export function leadSettled(agent, page) {
+  return agent.state === "done" || (agent.state === "working" && backgroundWork(page.backgroundTasks) === "commands");
 }
 
 // Orca records how each turn ended, and treats all three endings as done. A stopped or steered turn is
@@ -291,7 +324,9 @@ export function settledTurn(turn) {
 export function checkIdle(agent, page, handoff, options, inventory, now) {
   const skip = (label, detail) => ({ label, detail });
   if (inventory.workers.get(agent.id) === true) return skip("Open dispatch", "Orchestration still owns this chat.");
-  if (agent.state === "working" || page.working) return skip("Working", "An agent turn is active.");
+  const work = backgroundWork(page.backgroundTasks);
+  // Orca's working state alone means a turn only when nothing in the background explains it.
+  if (page.working || (agent.state === "working" && work === "none")) return skip("Working", "An agent turn is active.");
   if (["waiting", "blocked"].includes(agent.state) || page.actionablePromptIds.length) {
     return skip("Needs input", "Resolve the pending prompt or approval.");
   }
@@ -299,7 +334,10 @@ export function checkIdle(agent, page, handoff, options, inventory, now) {
       page.submissions.some(row => !["accepted", "rejected"].includes(row.dispatchState))) {
     return skip("Pending work", "The journal has queued, paused, or unresolved input.");
   }
-  if (hasBackgroundWork(page.backgroundTasks)) return skip("Background work", "Orca reports background work for this chat.");
+  if (work === "agents") return skip("Background work", "Orca reports background work for this chat.");
+  if (work === "commands" && !COMPACTS_BESIDE_TASKS.has(agent.provider)) {
+    return skip("Background commands", "Orca runs /compact in this provider's chats only after their background commands end.");
+  }
   if (inventory.workers.has(agent.id)) return skip("Orchestration chat", "This chat has been assigned as a worker.");
   if (!inventory.complete) return skip("Dispatch status unknown", "Worker inventory is incomplete or could not map a live dispatch.");
   if (handoff?.owner !== "native" || handoff.phase !== "idle" || handoff.direction !== null ||
@@ -311,7 +349,7 @@ export function checkIdle(agent, page, handoff, options, inventory, now) {
   }
   if (options.sessionNeverStarted !== false) return skip("No completed turn", "Orca has not confirmed this chat started.");
   const turn = page.latestTurn?.turn;
-  if (agent.state !== "done" || !settledTurn(turn) ||
+  if (!leadSettled(agent, page) || !settledTurn(turn) ||
       !bounded(turn.completedAt, 1, now) || !bounded(agent.updatedAt, 1, now)) {
     return skip("Idle state unconfirmed", "Both the live agent and latest journal turn must be settled.");
   }

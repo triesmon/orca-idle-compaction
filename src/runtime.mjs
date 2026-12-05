@@ -68,9 +68,11 @@ const READS = new Set([
 const FLOATING_TABS = JSON.stringify({ worktree: "id:global-floating-terminal" });
 
 export class RuntimeError extends Error {
-  constructor(code, message) {
+  // `refused` marks an answer from Orca that turned the request down, as opposed to no usable answer.
+  constructor(code, message, refused = false) {
     super(message);
     this.code = code;
+    this.refused = refused;
   }
 }
 
@@ -128,7 +130,7 @@ async function rpc(endpoint, method, params, timeout = 8500) {
             finish(null, reply.result);
           } else {
             const code = /^[a-z][a-z0-9_]{0,79}$/.test(reply.error?.code) ? reply.error.code : "unknown";
-            finish(new RuntimeError(code, `Orca refused the request (${code}).`));
+            finish(new RuntimeError(code, `Orca refused the request (${code}).`, true));
           }
         }
       } catch {
@@ -149,17 +151,19 @@ export async function verifyRuntime() {
   return { runtimeId: result.runtimeId, version: result.appVersion };
 }
 
+// One durable claim per chat and turn. Both the sidebar worker and companion use this directory.
+function claimPath(id, turnId) {
+  return join(attemptRoot, "attempts", createHash("sha256").update(JSON.stringify([id, turnId])).digest("hex"));
+}
+
 export async function claimCompaction(id, turnId) {
-  const directory = join(attemptRoot, "attempts");
-  for (const path of [attemptRoot, directory]) {
+  for (const path of [attemptRoot, join(attemptRoot, "attempts")]) {
     await mkdir(path, { mode: 0o700 }).catch(error => {
       if (error.code !== "EEXIST") throw error;
     });
     if (!await trustedDirectory(path)) throw new Error("Compaction attempt storage is unavailable.");
   }
-  // One durable claim per chat and turn. Both the sidebar worker and companion use this directory.
-  const key = createHash("sha256").update(JSON.stringify([id, turnId])).digest("hex");
-  const path = join(directory, key);
+  const path = claimPath(id, turnId);
   let file;
   try {
     file = await open(path, "wx", 0o600);
@@ -169,6 +173,17 @@ export async function claimCompaction(id, turnId) {
   }
   await file.close();
   return () => unlink(path);
+}
+
+// True once /compact has been claimed for this chat turn. The scheduler never sends twice for one turn.
+export async function compactionClaimed(id, turnId) {
+  try {
+    await lstat(claimPath(id, turnId));
+    return true;
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+    throw error;
+  }
 }
 
 export function compactEnvelope(sessionId, fence) {

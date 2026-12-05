@@ -214,7 +214,8 @@
 
   function idleCell(chat) {
     const cell = node("div", "idle-time");
-    if (chat.state === "done" && Number.isFinite(chat.idleMs)) {
+    // Orca reports an idle chat as working while its background commands run.
+    if ((chat.state === "done" || chat.idle) && Number.isFinite(chat.idleMs)) {
       const age = node("span", "", idleAge(chat.idleMs));
       age.dataset.since = chat.sampledAt - chat.idleMs;
       cell.append(node("span", "sr-only", "Idle "), age);

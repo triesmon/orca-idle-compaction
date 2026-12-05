@@ -25,6 +25,8 @@ The panel lists idle chats by project, with each chat's model, idle time, contex
 
 Idle time starts when a chat's last turn ends, whether it finished, failed or was stopped. Right before sending, the plugin rechecks the chat's history, and it tries at most once per turn. If new work starts just after that check, Orca can queue `/compact` behind it.
 
+A chat whose last turn left a shell command or monitor running, such as a dev server, still counts as idle. Orca accepts `/compact` beside those only in a Claude chat, so a Claude chat compacts while the command runs, and any other chat shows **Background commands** until it ends. A chat with subagents or workflows running shows **Background work** and waits for them.
+
 Orca offers `/compact` for all of its chat providers: Claude, Codex, OpenCode, OpenCode 2, Pi, Grok and OMP. The plugin has been tested live with Claude and Codex.
 
 ## Claude workers (optional)
@@ -36,6 +38,8 @@ ln -s /path/to/orca-idle-compaction/skills/orca-idle-workers ~/.agents/skills/or
 ```
 
 For a Claude worker started some other way with `--keep-open`, choose **Close worker when finished** on its row. Either way, its chat must stay selected and automatic compaction must be on for Claude. The plugin closes a worker only after it reports success and goes idle (Claude's idle time, capped at three minutes). If its context is over Claude's threshold, `/compact` has to finish first. If anything doesn't check out, the worker stays open.
+
+A worker that left a command running stays open, because closing it would end the command. Until the command ends, its chat compacts like any other Claude chat.
 
 ## Access and privacy
 

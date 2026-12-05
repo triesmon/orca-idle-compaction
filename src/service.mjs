@@ -1,8 +1,10 @@
-import { claimCompaction, compactEnvelope, readRuntime, releaseManagedWorker, sendCompactCommand, verifyRuntime } from "./runtime.mjs";
+import {
+  claimCompaction, compactEnvelope, compactionClaimed, readRuntime, releaseManagedWorker, sendCompactCommand, verifyRuntime
+} from "./runtime.mjs";
 import { chatStatus } from "./chat-status.mjs";
 import {
   AUTO_BLOCK, readSettings, changeSettings, chatSelection, evaluate, extractContext, sessionId, providerId, automaticFor, hasAutomaticPolicy,
-  workerInventory, sameCoordinate, trustworthyPage, checkIdle, settledTurn, hasBackgroundWork, compactionEvents, POLL_MS,
+  workerInventory, sameCoordinate, trustworthyPage, checkIdle, settledTurn, backgroundBlocks, leadSettled, compactionEvents, POLL_MS,
   retainedClaudeWorkers, managedWorkerMatches, confirmedWorkerCompact, workerIdleMs, WORKER_WINDOW_MS, DISPATCH_ID
 } from "./policy.mjs";
 
@@ -28,9 +30,10 @@ function sessionModel(options) {
   return { id, label: safeLabel(catalog?.label, fallback) };
 }
 
-function idleJournal(page) {
+// With no provider, any background work counts as busy. A worker is checked that way before it is closed.
+function idleJournal(page, provider) {
   return !page.working && !page.queuedMessages.length && !page.actionablePromptIds.length &&
-    !hasBackgroundWork(page.backgroundTasks) && page.queuePause === null && page.nextQueuedMessageId === null &&
+    !backgroundBlocks(provider, page.backgroundTasks) && page.queuePause === null && page.nextQueuedMessageId === null &&
     page.submissions.every(submission => ["accepted", "rejected"].includes(submission.dispatchState));
 }
 
@@ -62,15 +65,18 @@ async function inspect(agent, read, inventory, { afterCompactAttempt = false } =
       (lastCommand === "compact" ? { label: "Already compacted", detail: "Waits for another chat turn." } : null) ??
       (usage.percentage === null || !usage.fresh ?
         { label: "Context unknown", detail: "Orca has no current usage reading for the latest turn." } : null);
-    const block = checkIdle(agent, page, handoff, options, inventory, now) ??
+    const blockWith = workers => checkIdle(agent, page, handoff, options, { ...inventory, workers }, now) ??
       (afterCompactAttempt ? null : candidateBlock);
+    const block = blockWith(inventory.workers);
     const idleMs = Number.isSafeInteger(turn?.completedAt) && Number.isSafeInteger(agent.updatedAt) ?
       Math.max(0, now - Math.max(turn.completedAt, agent.updatedAt)) : null;
-    const idle = agent.state === "done" && settledTurn(turn) && idleMs !== null &&
-      turn.completedAt <= now && agent.updatedAt <= now && inventory.workers.get(agent.id) !== true && idleJournal(page);
+    const idle = leadSettled(agent, page) && settledTurn(turn) && idleMs !== null && turn.completedAt <= now &&
+      agent.updatedAt <= now && inventory.workers.get(agent.id) !== true && idleJournal(page, agent.provider);
     return {
       ...agent, model, percentage: usage.percentage, estimated: usage.estimated === true,
       contextFresh: usage.fresh, idle, idleMs, sampledAt: now, block,
+      // What would hold a worker's chat back if it were any other chat.
+      chatBlock: block?.label === "Orchestration chat" ? blockWith(new Map()) : undefined,
       coordinate: { fence: page.fence, liveCursor: page.liveCursor, turnId: page.latestTurn?.itemId },
       completedAt: turn?.completedAt, lastCompact,
       canCompactManually: options?.conversationCommands?.includes("compact") === true &&
@@ -148,6 +154,13 @@ async function fetchSnapshot(api, include = () => true) {
 
 export class InputError extends Error {}
 
+// A managed worker that left a command running stays open. Until the command ends, its chat is held back only by
+// what would hold any other chat back.
+function blockFor(row, worker, job) {
+  return worker?.backgroundWait && managedWorkerMatches(worker, job) && !job.attempt &&
+    row.block?.label === "Orchestration chat" ? row.chatBlock : row.block;
+}
+
 function providerRule(settings, provider) {
   return provider && Object.hasOwn(settings.providerPolicies, provider) ? settings.providerPolicies[provider] : null;
 }
@@ -163,8 +176,13 @@ function commandStatus(result) {
   return { kind: "unconfirmed", detail: "Orca did not confirm handing over /compact." };
 }
 
-const runtime = { verify: verifyRuntime, read: readRuntime, claim: claimCompaction, compact: sendCompactCommand,
-  releaseWorker: releaseManagedWorker };
+// A reply from Orca that refuses the command is definite. A timeout or a dropped connection is not.
+function sendCompact(api, runtimeId, envelope) {
+  return api.compact(runtimeId, envelope).catch(error => error?.refused === true ? { ok: false } : null);
+}
+
+const runtime = { verify: verifyRuntime, read: readRuntime, claim: claimCompaction, claimed: compactionClaimed,
+  compact: sendCompactCommand, releaseWorker: releaseManagedWorker };
 
 export function createService(storage, api = runtime) {
   let snapshot;
@@ -189,9 +207,24 @@ export function createService(storage, api = runtime) {
     return next;
   }
 
+  // The scheduler sends /compact once per chat turn. A chat it already tried waits for another turn, so the
+  // panel says that instead of promising a compaction.
+  async function markAttempted(chats) {
+    if (typeof api.claimed !== "function") return;
+    await Promise.all(chats.map(async chat => {
+      const key = chat.block?.label === "Orchestration chat" ? "chatBlock" : "block";
+      if (chat[key] || !chat.coordinate?.turnId) return;
+      if (await api.claimed(chat.id, chat.coordinate.turnId).catch(() => false)) {
+        chat[key] = { label: "Already attempted", detail: "/compact was sent for this turn and did not run. Waits for another chat turn." };
+      }
+    }));
+  }
+
   async function refresh() {
     try {
-      snapshot = await fetchSnapshot(api);
+      const current = await fetchSnapshot(api);
+      await markAttempted(current.chats);
+      snapshot = current;
       stateError = null;
     } catch {
       snapshot = undefined;
@@ -214,13 +247,13 @@ export function createService(storage, api = runtime) {
     const { idleMinutes, contextPercent, providerPolicies } = settings;
     const defaults = { idleMinutes, contextPercent };
     const now = Date.now();
-    const chats = (snapshot?.chats ?? []).map(({ evidence, updatedAt, coordinate, completedAt, ...row }) => {
-      const selected = { ...row, optedIn: isSelected(row.id) };
+    const chats = (snapshot?.chats ?? []).map(({ evidence, updatedAt, coordinate, completedAt, chatBlock, ...row }) => {
       const policyOverride = providerRule(settings, row.provider);
       const worker = canRelease && snapshot.workers.find(candidate => candidate.id === row.id);
       const assignment = worker || snapshot.exitedWorkers.get(row.id);
       const job = assignment && settings.managedWorkers[assignment.dispatchId];
       const managed = managedWorkerMatches(assignment, job);
+      const selected = { ...row, block: blockFor({ ...row, chatBlock }, worker, job), optedIn: isSelected(row.id) };
       const rule = policyOverride ?? defaults;
       const evaluation = evaluate(selected, rule, now);
       const automatic = canSend && automaticFor(settings, row.provider);
@@ -292,7 +325,7 @@ export function createService(storage, api = runtime) {
                 latest.latestTurn?.itemId !== row.coordinate.turnId || !idleJournal(latest) ||
                 Date.now() >= attempt.deadline) return true;
             submitted = true;
-            const response = await api.compact(current.runtimeId, envelope).catch(() => null);
+            const response = await sendCompact(api, current.runtimeId, envelope);
             recordActivity(row, commandStatus(response));
           } finally {
             // Keep the attempt once submitted, even if Orca's acknowledgement is lost.
@@ -324,7 +357,9 @@ export function createService(storage, api = runtime) {
       row => isSelected(row.id) && automaticFor(settings, row.provider));
     if (Object.keys(settings.managedWorkers).length && await tickManagedWorkers(settings, current)) return;
     const { chats, runtimeId } = current;
-    for (const row of chats) {
+    for (const chat of chats) {
+      const worker = canRelease && current.workers.find(candidate => candidate.id === chat.id);
+      const row = { ...chat, block: blockFor(chat, worker, worker && settings.managedWorkers[worker.dispatchId]) };
       const rule = providerRule(settings, row.provider) ?? settings;
       if (!row.coordinate?.turnId || !evaluate({ ...row, optedIn: true }, rule, Date.now()).match) continue;
       const release = await api.claim(row.id, row.coordinate.turnId);
@@ -336,11 +371,11 @@ export function createService(storage, api = runtime) {
         const { page } = await api.read("agentSession.history",
           { sessionId: row.id, direction: "tail", limit: HISTORY_LIMIT }, runtimeId);
         if (!trustworthyPage(page, row.id, Date.now()) || !sameCoordinate(page, row.coordinate) ||
-            page.latestTurn?.itemId !== row.coordinate.turnId || !idleJournal(page)) continue;
+            page.latestTurn?.itemId !== row.coordinate.turnId || !idleJournal(page, row.provider)) continue;
 
         const envelope = compactEnvelope(row.id, page.fence);
         submitted = true;
-        const response = await api.compact(runtimeId, envelope).catch(() => null);
+        const response = await sendCompact(api, runtimeId, envelope);
         recordActivity(row, commandStatus(response));
         return;
       } finally {
@@ -372,9 +407,11 @@ export function createService(storage, api = runtime) {
       return { managed: true };
     }
     if (action === "tick") return tick(settings);
-    if (action === "state" || action === "dry-run") await refresh();
-    if (action === "settings" && input?.action === "manage-worker") {
-      await refresh();
+    const managingWorker = action === "settings" && input?.action === "manage-worker";
+    // A settings change redraws the panel from the last read, so read again once that is too old to evaluate.
+    const expired = action === "settings" && (!snapshot || Date.now() - snapshot.scannedAt > POLL_MS);
+    if (action === "state" || action === "dry-run" || managingWorker || expired) await refresh();
+    if (managingWorker) {
       const worker = snapshot?.workers.find(row => row.dispatchId === input.dispatchId);
       if (!canRelease || !worker || !snapshot.chats.some(row => row.id === worker.id) ||
           typeof input.value !== "boolean" || Object.keys(input).length !== 3 ||

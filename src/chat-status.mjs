@@ -9,6 +9,7 @@ const blocks = new Map([
   ["Working", ["Working", "busy"]],
   ["Pending work", ["Pending work", "busy"]],
   ["Background work", ["Background work", "busy"]],
+  ["Background commands", ["Background commands", "busy"]],
   ["Needs input", ["Needs input", "attention"]],
   ["State changed", ["Chat just changed", "attention"]],
   ["Unknown", ["Status unavailable", "attention"]],
@@ -55,6 +56,11 @@ export function chatStatus(chat, rule, worker, job) {
       { label: "Compaction unconfirmed", tone: "attention" };
   }
   if (label === "Orchestration chat") return describeWorker(chat, rule, worker, job);
+  if (label === "Already attempted") {
+    // The plugin tries once per turn. Orca refused that /compact or never confirmed it, and the chat hasn't moved since.
+    const status = { label: "Compaction didn't run", tone: "attention" };
+    return chat.canCompactManually ? { ...status, hint: "Run /compact in this chat." } : status;
+  }
   if (match || label === "Waiting for idle time" || label === "Below threshold") {
     // Only a chat that will compact gets a countdown. Below its threshold it won't, however long it idles.
     if (chat.percentage < rule.contextPercent) return { label: `Needs ${rule.contextPercent}% context`, tone: "below" };
